@@ -1,8 +1,8 @@
 # DEVELOPMENT_PLAN.md
 
 **Project:** Elena — Enterprise WhatsApp API & Automation Platform
-**Status:** Phase 2 complete (WhatsApp adapter). 161 automated tests green. See §8 for the
-verified report; Phases 3–14 remain.
+**Status:** Phase 3 complete (core backend: auth, tenancy, RBAC, audit). 250 automated tests
+green. See §8 for the verified report; Phases 4–14 remain.
 **Companions:** `ARCHITECTURE.md`, `DATABASE.md`, `docs/BAILEYS_API_REFERENCE.md`, `docs/BAILEYS_LIMITATIONS.md`
 
 ---
@@ -741,7 +741,159 @@ Remaining work:
 Next phase: PHASE 3 — Database schema and domain models.
 ```
 
-### Phase 3 … 14
+### PHASE 3 — Core backend (auth, tenancy, RBAC, audit) — **complete**
+
+```
+PHASE 3 — Core backend (auth, tenancy, RBAC, audit)
+Completed features:
+  Authentication is real and complete: register (creates a workspace and an owner membership),
+  login, logout, TOTP two-factor (enrol, confirm, challenge, replay refusal, recovery codes),
+  password change, password reset, email verification, session listing and revocation, login
+  history, account deletion, and suspension. Argon2id throughout.
+
+  TOTP is implemented in-house (`App\Support\Auth\Totp`, RFC 4226/6238, SHA-1, 6 digits, 30s,
+  ±1 window) and verified against both RFC test vector sets rather than eyeballed. Replay is
+  prevented by persisting the accepted counter (`two_factor_last_counter`), so a code captured
+  over a shoulder is useless for the rest of its window.
+
+  Tenancy has three layers that are tested independently, because they fail differently:
+    1. routing/middleware   a tenant is derived from the caller's ACTIVE membership, never from
+                            request input; naming another tenant is a 403, never a fallback
+    2. model scope          `TenantScope` adds `where tenant_id = …`; a create with no context
+                            throws rather than guessing a tenant
+    3. row-level security   ENABLE + FORCE, so the owning connection is filtered too; a raw
+                            `DB::table()` query is still confined
+
+  RBAC is a static catalogue of 61 permissions in 14 groups with an exhaustive role matrix
+  (owner/admin/developer/operator/viewer + super_admin/platform_support). Tenants may compose
+  custom roles but cannot invent permission keys — the matrix test asserts the seeder and the
+  catalogue agree in both directions, so a UI check and an enforcement check can never disagree.
+
+  Audit logging records the *diff*, not the row, and redacts by attribute-name fragment. Every
+  sensitive mutation writes a row carrying the request id, so a customer-quoted request id finds
+  the exact audit entry it produced.
+
+Implemented files:
+  app/Support/Tenancy/TenantSession.php        sole owner of the three GUCs; activate/focusUser/
+                                               clear/withoutIsolation/asSystem
+  app/Support/Tenancy/{TenantContext,TenantResolver,Principal}.php
+  app/Support/Rbac/{PermissionCatalogue,PermissionResolver,NavigationBuilder}.php
+  app/Support/Audit/AuditLogger.php            diff + fragment redaction
+  app/Support/Auth/{Totp,AuthService,TwoFactorService,AuthEventLogger}.php
+  app/Support/{PublicId,ErrorCode,ApiResponse}.php
+  app/Http/Middleware/{EstablishTenantContext,ResolveAccountContext,EnsurePermission,
+                       EnsurePlatformPermission,AssignRequestId}.php
+  app/Http/Controllers/Auth/{AuthController,AccountController,PasswordResetController}.php
+  app/Http/Controllers/{NavigationController,Platform/PlatformController}.php
+  app/Notifications/{ResetPasswordNotification,VerifyEmailNotification}.php
+  app/Models/Concerns/{HasUuidV7,BelongsToTenant,TenantScope}.php
+  app/Models/{User,Tenant,TenantMember,Role,Permission,ModelHasRole,ModelHasPermission,
+              Subscription,Plan,AuthEvent,AuditLog,NotificationRecord,TwoFactorRecoveryCode}.php
+  database/seeders/{RbacSeeder,PlanSeeder,SuperAdminSeeder}.php
+  database/migrations/2026_12_05_010{0,1,2,3,4,5}_*.php   (10 migrations)
+  routes/api.php, bootstrap/app.php, config/{elena,hashing}.php
+
+Database changes:
+  10 migrations, applied clean with `migrate:fresh`:
+    users (uuid pk, password_hash, two_factor_last_counter), tenants, tenant_members,
+    roles/permissions/role_permissions/model_has_roles/model_has_permissions,
+    plans/subscriptions, auth_events/two_factor_recovery_codes/password_reset_tokens,
+    audit_logs/notifications/system_settings, and the RLS migration.
+  Every tenant-owned table carries ENABLE + FORCE ROW LEVEL SECURITY. `tenants` gets a split
+  policy (SELECT via membership, write only from inside the tenant or under bypass) because a
+  single FOR ALL policy cannot express both and one of them is required for signup to work.
+  `personal_access_tokens` was rewritten from `morphs()` to `uuidMorphs()`: the stock shape makes
+  `tokenable_id` a bigint and the first token issuance fails against uuid users.
+
+API changes:
+  POST   /api/v1/auth/register|login|logout|two-factor-challenge|password
+  POST   /api/v1/auth/forgot-password|reset-password|email/verify/resend
+  GET    /api/v1/auth/verify-email/{id}/{hash}         (signed URL, no session)
+  GET    /api/v1/auth/me|sessions|login-history
+  DELETE /api/v1/auth/sessions/{id}|account
+  POST   /api/v1/auth/two-factor/enable|confirm|recovery-codes ; DELETE /api/v1/auth/two-factor
+  GET    /api/v1/navigation                             (tenant-scoped, permission-aware)
+  GET    /api/v1/platform/tenants|audit-logs|system-status   (platform permissions, audited)
+  Two token kinds, mutually exclusive by ability: `session` for normal use, and a 5-minute
+  `two-factor-challenge` token that only the challenge route accepts.
+
+Tests executed:
+  PHP (PHPUnit)  120 tests, 721 assertions (was 31). Suites: Auth (registration, login, 2FA,
+                 password reset, account), Tenancy (isolation), Rbac (catalogue matrix and the
+                 role × route matrix), Audit (trail).
+  Node (Vitest)  94 tests, unchanged and green.
+  Rust (cargo)   36 tests, unchanged and green.
+  Guards         adapter-imports (16 files, exactly one importer), no-gradient (20 files),
+                 OpenAPI drift (3 operations / 3 paths), Pint, ESLint, Next builds.
+  Live verification (each command was run; results are what they returned)
+    Real server on 127.0.0.1:7316 against the dev database:
+      register -> 201 with a workspace; login -> token; /auth/me -> tenant + 55 permissions,
+      roles ["owner"]; /navigation -> 12 sections. A second workspace registered, and the first
+      user naming its public id received 403 tenant_not_accessible while its own returned 200.
+      Super admin seeded from env, then /platform/tenants returned all 3 workspaces with free
+      plan limits, /platform/system-status returned real counts, /platform/audit-logs returned
+      the platform reads that had just been made.
+
+Test results:
+  All green. 250 automated tests (120 PHP + 94 Node + 36 Rust), 0 failures, 0 flakes.
+  Eight real defects were found and fixed during the phase, each by a test or a live probe:
+    1. **Tenant resolution was impossible.** Reading `tenant_members` is RLS-protected, and
+       nothing set `elena.user_id` before the resolver ran, so every authenticated user read as
+       "no membership" and the entire workspace surface was unreachable. The middleware now sets
+       the user GUC first, and resolution activates the tenant before computing permissions —
+       without that, every principal resolved with an empty permission set while every request
+       returned 403.
+    2. **`tenants` had no RLS at all**, so tenant rows were globally readable and writable. It
+       now has a split read/write policy; signup works because the insert policy admits an
+       authenticated caller, and cross-tenant writes are refused.
+    3. **A tenant-less audit row could not be written.** A platform read produces an audit row
+       with `tenant_id = NULL`, which no tenant policy admits. The logger now writes such rows
+       under the bypass, decided by the *row's* tenant rather than the actor's — a platform
+       administrator has a workspace of their own.
+    4. **`withoutIsolation` destroyed the caller's tenant.** It restored the GUCs to empty
+       instead of their previous values, so a platform read followed by any tenant-scoped write
+       in the same request failed with `new row violates row-level security policy`.
+    5. **`clear()` left the model layer scoped.** It reset the GUCs but not `TenantContext`, so
+       the next unit of work on a warm worker would have silently queried the previous tenant.
+    6. **The platform tenant listing only worked by accident.** It built its payload with
+       tenant-scoped relations *outside* the bypass, relying on a stale tenant context; with
+       that fixed it threw. The payload is now built inside the bypass.
+    7. **No reset or verification email could ever be sent.** Both used Laravel's default
+       notifications, which link to routes this API does not define, so requesting a reset threw
+       `Route [password.reset] not defined`. Both notifications are now explicit and point the
+       reset link at the dashboard.
+    8. **The audit redactor missed recovery codes.** TOTP recovery codes are bearer credentials
+       that are not named "token" or "secret", so they reached the log. `recovery` and `code` are
+       now redacted fragments; a test feeds real secrets through and asserts none survive.
+    Two smaller shape bugs: `personal_access_tokens` keyed on a bigint (defect noted above), and
+    `audit_logs.resource_id` is a uuid, so recording a bigint session id aborted the transaction
+    and turned a successful revocation into a 500 — it is recorded in `after` instead.
+
+Known limitations:
+  - No observation-ledger entry is closed. O1–O9 need a controlled session against a real
+    WhatsApp account, which this environment does not have; QR login and DELIVERED/READ remain
+    disabled by design, exactly as in Phase 2.
+  - Roles are **not** a strict privilege ladder, and this is deliberate. `developer` and
+    `operator` are a separation of duties: a developer builds integrations and reads logs but
+    cannot connect a device or start a campaign; an operator runs devices and campaigns but
+    cannot mint API keys. A test asserts each has something the other lacks, so the distinction
+    cannot be quietly collapsed later.
+  - `owner` does not hold `platform.*` permissions. Platform capability is disjoint from tenant
+    capability by design, and a test asserts the two vocabularies do not intersect.
+  - RLS does not defend against a compromised application process — nothing at the SQL layer
+    can. It defends against application *bugs*: a forgotten `where`, a new model without the
+    scope, a hand-written query. Those all still fail closed unless the code explicitly raises
+    the bypass.
+  - Email delivery is not wired to a real transport in this environment (the `log` mailer is
+    used); the notification classes are real and tested, the transport is configuration.
+
+Remaining work:
+  None from Phase 3.
+
+Next phase: PHASE 4 — Device management.
+```
+
+### Phase 4 … 14
 
 *(to be filled at the end of each phase with the report format below)*
 

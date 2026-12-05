@@ -28,6 +28,15 @@ return [
     ],
 
     /*
+    | Public URLs the *emails* link to. Separate from the API base: a password
+    | reset link must land on a page a person can type into, not on a JSON
+    | endpoint.
+    */
+    'frontend' => [
+        'dashboard_url' => env('DASHBOARD_URL', 'http://localhost:3000'),
+    ],
+
+    /*
     | Internal service endpoints. Laravel never talks to WhatsApp directly; it
     | calls the Rust gateway, which calls the Node engine.
     */
@@ -64,8 +73,9 @@ return [
     | the flag exists so a migration can run with it disabled deliberately.
     */
     'tenancy' => [
+        // RLS is the third isolation layer. Disable only for a database that
+        // cannot carry the policies (see TenantSession for what changes).
         'enforce_rls' => (bool) env('ELENA_ENFORCE_RLS', true),
-        'setting_key' => 'elena.tenant_id',
     ],
 
     /*

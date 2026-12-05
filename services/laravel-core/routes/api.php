@@ -1,6 +1,13 @@
 <?php
 
+use App\Http\Controllers\Auth\AccountController;
+use App\Http\Controllers\Auth\AuthController;
+use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\HealthController;
+use App\Http\Controllers\NavigationController;
+use App\Http\Controllers\Platform\PlatformController;
+use App\Http\Middleware\EstablishTenantContext;
+use App\Http\Middleware\ResolveAccountContext;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -12,10 +19,127 @@ use Illuminate\Support\Facades\Route;
 | design: an orchestrator must be able to probe a service before it has any
 | credentials, and they expose nothing but status.
 |
+| Authentication uses Sanctum bearer tokens. There are two authenticated scopes,
+| and the split is deliberate:
+|
+|   `account`  — the user's own profile, sessions, 2FA. Needs a signed-in user,
+|                not a workspace. A newly invited user, or a platform operator
+|                with no workspace of their own, still needs these.
+|
+|   `tenant`   — everything that touches workspace data. Requires an ACTIVE
+|                membership, and derives the tenant from it. It never takes a
+|                tenant id from the request body.
+|
 */
 
 Route::prefix('v1')->group(function (): void {
+    /*
+    | Unauthenticated.
+    */
     Route::get('/health', [HealthController::class, 'live'])->name('api.v1.health');
     Route::get('/ready', [HealthController::class, 'ready'])->name('api.v1.ready');
     Route::get('/version', [HealthController::class, 'version'])->name('api.v1.version');
+
+    Route::prefix('auth')->name('api.v1.auth.')->group(function (): void {
+        Route::post('/register', [AuthController::class, 'register'])->name('register');
+        Route::post('/login', [AuthController::class, 'login'])->name('login');
+
+        Route::post('/forgot-password', [PasswordResetController::class, 'sendResetLink'])
+            ->name('forgot-password');
+        Route::post('/reset-password', [PasswordResetController::class, 'reset'])
+            ->name('reset-password');
+
+        // Signed URL: the signature is the credential, so no session is required.
+        // That is what lets a user verify from a phone after registering on a
+        // laptop.
+        Route::get('/verify-email/{id}/{hash}', [PasswordResetController::class, 'verify'])
+            ->middleware('signed')
+            ->name('verify-email');
+    });
+
+    /**
+     * The one route a challenge token may reach.
+     *
+     * It requires `two-factor-challenge` rather than `session`, so neither token
+     * kind can be used where the other belongs.
+     */
+    Route::middleware(['auth:sanctum', 'abilities:two-factor-challenge'])
+        ->post('/auth/two-factor-challenge', [AuthController::class, 'twoFactorChallenge'])
+        ->name('api.v1.auth.two-factor-challenge');
+
+    /**
+     * Account-scoped. A signed-in user, no workspace required.
+     *
+     * `abilities:session` is what keeps the two token kinds apart. A session token
+     * carries `session`; the short-lived token issued between password and TOTP
+     * carries only `two-factor-challenge`. Requiring the ability here means a
+     * challenge token cannot be used as a session even if a route is added later
+     * without thinking about it.
+     */
+    Route::middleware(['auth:sanctum', 'abilities:session', ResolveAccountContext::class])->group(function (): void {
+        Route::prefix('auth')->name('api.v1.auth.')->group(function (): void {
+            Route::post('/email/verify/resend', [PasswordResetController::class, 'resendVerification'])
+                ->name('verify-email.resend');
+
+            Route::post('/logout', [AuthController::class, 'logout'])->name('logout');
+            Route::get('/me', [AuthController::class, 'me'])->name('me');
+
+            Route::post('/password', [AccountController::class, 'changePassword'])
+                ->name('password.change');
+
+            Route::get('/sessions', [AccountController::class, 'sessions'])->name('sessions.index');
+            Route::delete('/sessions/{sessionId}', [AccountController::class, 'revokeSession'])
+                ->name('sessions.revoke');
+
+            Route::get('/login-history', [AccountController::class, 'loginHistory'])
+                ->name('login-history');
+
+            Route::post('/two-factor/enable', [AccountController::class, 'beginTwoFactor'])
+                ->name('two-factor.begin');
+            Route::post('/two-factor/confirm', [AccountController::class, 'confirmTwoFactor'])
+                ->name('two-factor.confirm');
+            Route::delete('/two-factor', [AccountController::class, 'disableTwoFactor'])
+                ->name('two-factor.disable');
+            Route::post('/two-factor/recovery-codes', [AccountController::class, 'regenerateRecoveryCodes'])
+                ->name('two-factor.recovery-codes');
+
+            Route::delete('/account', [AccountController::class, 'deleteAccount'])
+                ->name('account.delete');
+        });
+
+        /*
+        | Platform administration. Guarded by platform permissions, a vocabulary
+        | disjoint from tenant permissions, and deliberately outside the tenant
+        | scope: a platform operator acts *on* tenants, not *as* one. Every read
+        | here raises the audited RLS bypass and writes an audit row.
+        */
+        Route::prefix('platform')->name('api.v1.platform.')->group(function (): void {
+            Route::get('/tenants', [PlatformController::class, 'tenants'])
+                ->middleware('platform.permission:platform.tenant.view')
+                ->name('tenants.index');
+
+            Route::get('/audit-logs', [PlatformController::class, 'auditLogs'])
+                ->middleware('platform.permission:platform.audit.view')
+                ->name('audit-logs.index');
+
+            Route::get('/system-status', [PlatformController::class, 'systemStatus'])
+                ->middleware('platform.permission:platform.monitor')
+                ->name('system-status');
+        });
+    });
+
+    /*
+    | Tenant-scoped. Everything below requires an ACTIVE membership, and the
+    | tenant is derived from it.
+    |
+    | The session ability is required here too: without it the 2FA challenge
+    | token would reach workspace data, which is precisely the bypass the second
+    | factor exists to prevent.
+    */
+    Route::middleware(['auth:sanctum', 'abilities:session', EstablishTenantContext::class])->group(function (): void {
+        // The permission-aware navigation payload the dashboard renders its
+        // sidebar from. It reports what the caller may do, so a hidden menu item
+        // and a blocked request can never disagree.
+        Route::get('/navigation', [NavigationController::class, 'show'])->name('api.v1.navigation');
+    });
 });
