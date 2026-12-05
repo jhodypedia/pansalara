@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+/*
+ * Elena design tokens.
+ *
+ * Solid colours only — there is no gradient token, and `npm run lint:no-gradient`
+ * fails the build if one is introduced anywhere in the frontend.
+ *
+ * Values mirror packages/design-tokens/src/index.ts, which is the single source
+ * of truth for the palette used by code (e.g. status → colour mapping).
+ */
+
+:root {
+  --elena-background: #f8fafc;
+  --elena-surface: #ffffff;
+  --elena-surface-muted: #f1f5f9;
+  --elena-text: #111827;
+  --elena-text-muted: #64748b;
+  --elena-border: #e5e7eb;
+  --elena-primary: #2563eb;
+  --elena-success: #16a34a;
+  --elena-warning: #d97706;
+  --elena-danger: #dc2626;
+
+  --elena-radius-sm: 0.25rem;
+  --elena-radius-md: 0.5rem;
+  --elena-radius-lg: 0.75rem;
+
+  color-scheme: light;
+}
+
+.dark {
+  --elena-background: #09090b;
+  --elena-surface: #18181b;
+  --elena-surface-muted: #202024;
+  --elena-text: #fafafa;
+  --elena-text-muted: #a1a1aa;
+  --elena-border: #303036;
+  --elena-primary: #3b82f6;
+  --elena-success: #22c55e;
+  --elena-warning: #f59e0b;
+  --elena-danger: #ef4444;
+
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-background: var(--elena-background);
+  --color-surface: var(--elena-surface);
+  --color-surface-muted: var(--elena-surface-muted);
+  --color-foreground: var(--elena-text);
+  --color-muted-foreground: var(--elena-text-muted);
+  --color-border: var(--elena-border);
+  --color-primary: var(--elena-primary);
+  --color-success: var(--elena-success);
+  --color-warning: var(--elena-warning);
+  --color-danger: var(--elena-danger);
+}
+
+body {
+  background: var(--elena-background);
+  color: var(--elena-text);
+  font-family: var(--font-sans), ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}

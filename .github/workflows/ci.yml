@@ -1,0 +1,233 @@
+name: CI
+
+# ---------------------------------------------------------------------------
+# Runs on every push and pull request. Each job is independent so a lint
+# failure reports in minutes rather than after the whole matrix.
+#
+# The gates that must never be skipped:
+#   - adapter-imports: only one file may import the WhatsApp package
+#   - no-gradient:     the UI is solid-colour only
+#   - migration-dry-run: migrations apply to a clean schema
+# ---------------------------------------------------------------------------
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "22"
+  PHP_VERSION: "8.3"
+
+jobs:
+  # -------------------------------------------------------------------------
+  guards:
+    name: Architectural guards
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Guard — only the adapter imports the WhatsApp package
+        run: node services/whatsapp-engine/scripts/check-adapter-imports.mjs
+
+      - name: Guard — no gradients in the UI
+        run: node scripts/no-gradient.mjs
+
+      - name: Guard — the published OpenAPI matches the code
+        run: |
+          set -euo pipefail
+          npm run build --workspace packages/api-contracts
+          npm run validate --workspace packages/api-contracts
+          # Regenerating must not change the committed file.
+          if ! git diff --exit-code -- packages/api-contracts/openapi.json; then
+            echo "::error::openapi.json is stale — run 'npm run build --workspace packages/api-contracts' and commit it"
+            exit 1
+          fi
+
+      - name: Guard — no committed secrets or .env files
+        run: |
+          set -euo pipefail
+          # A committed .env is a leaked credential. Examples are fine.
+          if git ls-files | grep -E '(^|/)\.env$'; then
+            echo "::error::a .env file is committed; it must be gitignored"
+            exit 1
+          fi
+          # Signing keys and session keys must never be hardcoded.
+          if grep -rInE '(ENGINE_INTERNAL_KEY_SECRET|ELENA_INTERNAL_KEY_SECRET|APP_KEY)\s*=\s*[A-Za-z0-9+/]{24,}' \
+               --include='*.yml' --include='*.yaml' --include='*.php' --include='*.ts' \
+               --exclude-dir=node_modules --exclude-dir=vendor --exclude-dir=target . ; then
+            echo "::error::a long literal secret looks committed"
+            exit 1
+          fi
+          echo "No committed secrets found."
+
+  # -------------------------------------------------------------------------
+  node:
+    name: Node — lint, typecheck, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build shared types
+        run: npm run build --workspace packages/shared-types
+
+      - name: Typecheck
+        run: npm run typecheck --workspaces --if-present
+
+      - name: Lint
+        run: npm run lint --workspaces --if-present
+
+      - name: Test
+        run: npm run test --workspace services/whatsapp-engine
+
+      - name: Build the Next.js apps
+        run: |
+          npm run build --workspace apps/dashboard
+          npm run build --workspace apps/admin
+
+  # -------------------------------------------------------------------------
+  php:
+    name: PHP — lint, test, migrations
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: elena
+          POSTGRES_PASSWORD: elena_dev_password
+          POSTGRES_DB: elena_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U elena -d elena_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 3s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ env.PHP_VERSION }}
+          extensions: pdo_pgsql, pgsql, redis, zip, intl, bcmath, pcntl
+          coverage: none
+
+      - name: Install Composer dependencies
+        working-directory: services/laravel-core
+        run: composer install --prefer-dist --no-interaction --no-progress
+
+      - name: Prepare environment
+        working-directory: services/laravel-core
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+          # The test suite points at elena_test in phpunit.xml; this is the app env.
+          sed -i 's|^DB_DATABASE=.*|DB_DATABASE=elena_test|' .env
+          sed -i 's|^DB_HOST=.*|DB_HOST=127.0.0.1|' .env
+          sed -i 's|^DB_USERNAME=.*|DB_USERNAME=elena|' .env
+          sed -i 's|^DB_PASSWORD=.*|DB_PASSWORD=elena_dev_password|' .env
+          sed -i 's|^REDIS_HOST=.*|REDIS_HOST=127.0.0.1|' .env
+          sed -i 's|^GATEWAY_KEY_SECRET=.*|GATEWAY_KEY_SECRET=dev-secret|' .env
+          sed -i 's|^ENGINE_KEY_SECRET=.*|ENGINE_KEY_SECRET=dev-secret|' .env
+          sed -i 's|^ELENA_INTERNAL_KEY_SECRET=.*|ELENA_INTERNAL_KEY_SECRET=dev-secret|' .env
+
+      - name: Lint (Pint)
+        working-directory: services/laravel-core
+        run: ./vendor/bin/pint --test
+
+      - name: Test
+        working-directory: services/laravel-core
+        run: php artisan test
+
+      - name: Migration dry-run on an empty schema
+        working-directory: services/laravel-core
+        run: |
+          php artisan migrate:fresh --force
+          php artisan migrate:status
+
+  # -------------------------------------------------------------------------
+  rust:
+    name: Rust — lint, test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/rust-gateway
+
+      - name: Format check
+        working-directory: services/rust-gateway
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        working-directory: services/rust-gateway
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        working-directory: services/rust-gateway
+        run: cargo test --workspace
+
+  # -------------------------------------------------------------------------
+  compose:
+    name: Compose — configuration validity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate the production compose file
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          echo "docker-compose.yml parses"
+
+      - name: Validate the development compose file
+        run: |
+          docker compose -f docker-compose.dev.yml config --quiet
+          echo "docker-compose.dev.yml parses"
+
+      - name: Only the proxy publishes ports in production
+        run: |
+          set -euo pipefail
+          # Render the config and list every published port with its service.
+          published=$(docker compose -f docker-compose.yml config \
+            | awk '/^  [a-z]/{svc=$1} /published:/{print svc, $2}')
+          echo "$published"
+          offenders=$(echo "$published" | grep -v '^proxy:' | grep -v '^$' || true)
+          if [ -n "$offenders" ]; then
+            echo "::error::these services publish ports and must not:"
+            echo "$offenders"
+            exit 1
+          fi
+          echo "Only the proxy publishes ports."

@@ -1,0 +1,83 @@
+# ---------------------------------------------------------------------------
+# Dependencies
+# ---------------------------------------------------------------------------
+node_modules/
+vendor/
+target/
+.cargo/
+
+# ---------------------------------------------------------------------------
+# Build output
+# ---------------------------------------------------------------------------
+dist/
+build/
+.next/
+out/
+*.tsbuildinfo
+
+# ---------------------------------------------------------------------------
+# Secrets and environment
+#
+# `.env.example` files are tracked; real `.env` files never are. The CI guard
+# fails the build if a `.env` is committed, so this is enforced, not advisory.
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+!**/.env.example
+
+# Signing material and keys generated at run time.
+*.pem
+*.key
+!infrastructure/nginx/*.example
+
+# WhatsApp session material — the single most sensitive artefact on disk.
+*.session
+engine-data/
+auth-state/
+data/auth/
+
+# SQLite databases (dev convenience, never committed).
+*.sqlite
+*.sqlite3
+*.db
+
+# Uploaded media in development.
+storage/app/media/
+storage/app/private/
+storage/logs/*.log
+
+# ---------------------------------------------------------------------------
+# Editors and OS
+# ---------------------------------------------------------------------------
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.example.json
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# ---------------------------------------------------------------------------
+# Test and coverage output
+# ---------------------------------------------------------------------------
+coverage/
+.nyc_output/
+.phpunit.result.cache
+.phpunit.cache/
+tests/__snapshots__/*.diff
+
+# ---------------------------------------------------------------------------
+# Logs
+# ---------------------------------------------------------------------------
+*.log
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# ---------------------------------------------------------------------------
+# Local tooling
+# ---------------------------------------------------------------------------
+.docker/
+*.local.json

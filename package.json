@@ -1,0 +1,26 @@
+{
+  "name": "elena-platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Elena \u2014 Enterprise WhatsApp API & Automation Platform",
+  "workspaces": [
+    "apps/*",
+    "services/whatsapp-engine",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "lint": "npm run lint --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present",
+    "lint:no-gradient": "node scripts/no-gradient.mjs",
+    "check:adapter": "node services/whatsapp-engine/scripts/check-adapter-imports.mjs",
+    "check:contracts": "npm run build --workspace packages/api-contracts && npm run validate --workspace packages/api-contracts"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

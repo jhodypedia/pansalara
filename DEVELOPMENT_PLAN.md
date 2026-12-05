@@ -1,0 +1,612 @@
+# DEVELOPMENT_PLAN.md
+
+**Project:** Elena — Enterprise WhatsApp API & Automation Platform
+**Status:** Phase 1 complete (foundation). 99 automated tests green. See §8 for the
+verified report; Phases 2–14 remain.
+**Companions:** `ARCHITECTURE.md`, `DATABASE.md`, `docs/BAILEYS_API_REFERENCE.md`, `docs/BAILEYS_LIMITATIONS.md`
+
+---
+
+## 0. Repository state at planning time
+
+Inspected before writing anything:
+
+```
+/home/boxd/laravel/
+└── PROMPT.md          (53 KB, the master engineering prompt — read in full, 2 770 lines)
+```
+
+There is no existing application code, no `composer.json`, no `package.json`, no migrations,
+no Docker configuration. **Greenfield.** Therefore Phase 1 starts from an empty monorepo, and
+no existing work needs preserving or migrating.
+
+No `node_modules` exists, so nothing in this plan is based on package internals. Every WhatsApp
+capability claim traces to S1/S2/S3 (see `docs/BAILEYS_API_REFERENCE.md` §0).
+
+---
+
+## 1. Phase 0 deliverables (this pass)
+
+| Deliverable | Status |
+|---|---|
+| Repository inspected | Done — greenfield, `PROMPT.md` only |
+| Official Elaina Baileys documentation reviewed (S1, S2, S3) | Done |
+| `ARCHITECTURE.md` — service boundaries, contracts, scheduling model | Done |
+| `DATABASE.md` — full schema, indexes, RLS, retention, migration order | Done |
+| `docs/BAILEYS_API_REFERENCE.md` — documented surface + verification status | Done |
+| `docs/BAILEYS_LIMITATIONS.md` — gaps and safe alternatives | Done |
+| `DEVELOPMENT_PLAN.md` — this file | Done |
+| Campaign scheduling semantics defined | Done (`ARCHITECTURE.md` §6, normative) |
+| Per-recipient delay defined | Done (§6.2) |
+| Independent per-device queues defined | Done (§6.4) |
+| Realtime event contract defined | Done (§7) |
+| Security boundaries defined | Done (§4, `DATABASE.md` §1.1) |
+| API contracts defined at the shape level | Done (§5); full OpenAPI is Phase 8 |
+
+**Explicitly not done, per instruction:** no implementation.
+
+---
+
+## 2. Non-negotiable engineering constraints (carried into every phase)
+
+1. **Documentation-only WhatsApp integration.** One file —
+   `services/whatsapp-engine/src/adapters/elaina-baileys.adapter.ts` — may import
+   `@rexxhayanasi/elaina-baileys`. Enforced by ESLint `no-restricted-imports` + a CI grep that
+   fails on any other importer.
+2. **No `node_modules` inspection.** Prohibited: reading package source, `grep`/`rg`/`find`/
+   `sed` over the package, IDE navigation into it, sub-agents doing any of the above, copying
+   implementation, patching, using undocumented methods. Permitted: `npm install`, `npm ls`,
+   type checking, and the published README/EXPERIMENTAL.
+3. **No invented APIs.** Anything not in the API reference is `UNVERIFIED` and must return a
+   capability error.
+4. **No fake anything.** No fake QR, no fake delivery status, no seeded production data, no
+   inert buttons, no placeholder pages, no TODO implementations.
+5. **No gradient.** Solid colors only, in both themes, everywhere.
+6. **Persisted scheduling truth.** No in-memory timer is authoritative. Enforced by review and by
+   the recovery tests in §7.
+7. **One writer per column.** Rust owns transmission facts; Laravel derives message status.
+8. **Tenant isolation at three layers** (scope, RLS, composite constraints) with an adversarial
+   test suite.
+9. **Ambiguity is `UNKNOWN`, never auto-retried.**
+10. **No spam evasion.** Consent, suppression, and documented health signals as hard stops.
+
+---
+
+## 3. Phase plan
+
+Each phase ends with: tests run → failures fixed → security review → docs updated → this file
+updated with completed/remaining → **no unresolved critical failure carried forward**.
+
+---
+
+### PHASE 1 — Foundation (monorepo + infra skeleton)
+
+**Goal:** every service boots, talks to Postgres and Redis, and has health endpoints. No domain
+logic.
+
+Tasks:
+
+1. Monorepo scaffold per `ARCHITECTURE.md` §3 (`apps/`, `services/`, `packages/`,
+   `infrastructure/`), root `package.json` workspaces + `Makefile` targets.
+2. `services/laravel-core`: Laravel 11 (latest stable), PHP 8.3+, Sanctum installed,
+   `.env.example`, `config/elena.php`, structured JSON logging, `healthz`/`readyz`.
+3. `services/rust-gateway`: Cargo workspace with `gateway`, `scheduler`, `events`, `webhooks`,
+   `shared` crates; Tokio + Axum + Serde + SQLx + Reqwest + Tracing + Redis; `healthz`/`readyz`/
+   `metrics`.
+4. `services/whatsapp-engine`: Node 22, TS strict, ESM (`"type": "module"`, `module: nodenext`),
+   Fastify internal HTTP server, `adapters/elaina-baileys.adapter.ts` created with the interface
+   from `ARCHITECTURE.md` §5.2 and **no implementation** — every method returns
+   `UnsupportedCapability` until its phase.
+5. `apps/dashboard`, `apps/admin`: Next.js (App Router) + TS + Tailwind + Lucide; design tokens
+   for the exact palette in the prompt (light `#F8FAFC`/`#FFFFFF`/`#F1F5F9`/`#111827`/`#64748B`/
+   `#E5E7EB`/`#2563EB`/`#16A34A`/`#D97706`/`#DC2626`; dark `#09090B`/`#18181B`/`#202024`/
+   `#FAFAFA`/`#A1A1AA`/`#303036`); **a lint rule that fails on any `gradient` utility class**.
+6. `docker-compose.dev.yml` + `docker-compose.yml` (Postgres 16, Redis 7, MinIO, Reverb, all
+   services). Only Nginx publishes ports. Health checks + restart policies on every service.
+7. `packages/shared-types` with the canonical event envelope and internal request/response types;
+   `packages/api-contracts` skeleton.
+8. CI: lint, typecheck, unit tests, migration dry-run, the adapter-import grep, the gradient grep.
+
+Exit criteria: `docker compose up` brings all services healthy; `make test` green; no service
+port except 80/443 published; `curl /readyz` on each service reports DB+Redis reachable.
+
+---
+
+### PHASE 2 — WhatsApp documentation, adapter, and the observation ledger
+
+**Goal:** a real device can be paired and can send a real text message, using only documented
+APIs. This is the highest-risk phase and is deliberately early.
+
+Tasks:
+
+1. Finalize `docs/BAILEYS_API_REFERENCE.md` against the installed version; record the exact
+   version and integrity hash in the engine's `package.json` + lockfile.
+2. Implement `ElainaBaileysAdapter`:
+   - `initialize` — per-device SQLite auth store directory, `hasOptionalMedia('sharp')` probe,
+     pino logger at `silent`/`warn` per env, capability document.
+   - `connect` — `makeWASocket` with the documented option subset from the API reference §2.1;
+     `ev.on('creds.update', saveCreds)`; `ev.process` for everything else.
+   - `disconnect` → `sock.end()`; `destroy` → `sock.logout()` + `clearAuth()`/directory delete.
+   - `requestPairingCode` → documented call with all documented error mappings.
+   - `sendText`, `sendMedia` (path-based), `sendLocation`, `sendInteractive` (via `MB`).
+   - `checkNumbers` → `onWhatsApp`; `getAccountHealth` → the two documented health calls.
+   - Explicit `UnsupportedCapability` for: QR (pending O1), sticker/audio/contact/reaction sends,
+     view-once text.
+3. Connection supervisor: exponential backoff + jitter, max attempts, circuit breaker, Redis
+   per-device lease so two workers cannot own one socket, graceful drain before `end()`.
+4. Event normalizer: documented events → internal event vocabulary (§12 of the API reference),
+   with `normalizeMessageContent` applied to every inbound message.
+5. **Observation ledger** (`BAILEYS_API_REFERENCE.md` §11): run one controlled, explicitly
+   authorized session against a real device and close O1 (QR shape), O2 (pairing-code field),
+   O8 (send-ack timing). Record findings. Nothing is enabled before it is recorded.
+6. Adapter contract tests with a **mock engine** (never a mocked package): the adapter is tested
+   through its own interface; the package is exercised only in the authorized manual session.
+7. `docs/BAILEYS_LIMITATIONS.md` updated with anything discovered.
+
+Exit criteria: pairing works end-to-end on a real device; a real text message is sent and its
+`SENT` status recorded; every unsupported capability returns a typed error; adapter is the only
+importer; O1/O2/O8 recorded or still explicitly blocking their features.
+
+**Risk:** if O1 cannot be closed, QR stays disabled and pairing-code is the only flow. That is an
+acceptable, documented outcome — not a reason to guess.
+
+---
+
+### PHASE 3 — Core backend (auth, tenancy, RBAC, audit)
+
+Tasks:
+
+1. Migrations for `users`, `tenants`, `tenant_members`, RBAC tables, `plans`, `subscriptions`
+   (schema only at this phase), `audit_logs`, `system_settings`.
+2. Auth: register, login, logout, email verification, password reset, password change, session
+   management, optional 2FA (TOTP), login history, account suspension/deletion. Argon2id.
+3. Tenancy resolution middleware: derive tenant from authenticated membership or API key; set
+   `elena.tenant_id` for RLS; reject any client-supplied tenant id.
+4. RBAC: permission catalogue seeder, platform roles (`super_admin`, `platform_support`), tenant
+   roles (`owner`, `admin`, `developer`, `operator`, `viewer`), custom roles, Gates/Policies,
+   `permission:` middleware, permission-aware navigation payload for the dashboard.
+5. Audit logging on every sensitive mutation (actor, action, resource, before/after, request id).
+6. API envelope (`success`/`message`/`data`/`meta.request_id`), exception handler, request-id
+   middleware, standard error codes.
+7. Tenant isolation test suite: cross-tenant read/write attempts on every route + raw SQL with a
+   forged `elena.tenant_id`.
+
+Exit criteria: auth flows pass; RBAC matrix test passes for every role × every sensitive route;
+isolation suite passes; audit rows exist for every mutation.
+
+---
+
+### PHASE 4 — Device management
+
+Tasks:
+
+1. `whatsapp_devices`, `whatsapp_sessions`, `whatsapp_connections`, `whatsapp_device_events`
+   migrations + RLS.
+2. Device CRUD with plan-based device limits; `engine_device_key` issuance.
+3. Connection orchestration: Laravel → Rust → Node; the documented state machine
+   (`CREATED → INITIALIZING → WAITING_FOR_PAIRING|WAITING_FOR_QR → CONNECTED → …`) with
+   `CONNECTED` set **only** from a documented `'open'` event.
+4. QR/pairing surface: pairing-code flow first (documented); QR only if O1 is closed.
+5. Session security: encrypted-at-rest SQLite per device, no plaintext anywhere, `reset session`
+   with explicit confirmation + audit entry, no session data in any API response or log.
+6. Realtime device events (`tenant.{id}.devices`) + reconnect re-sync.
+7. Device detail UI: status, last connected/disconnected, daily usage, queue size, current
+   campaign, connection log.
+
+Exit criteria: pair a real device; disconnect/reconnect; session survives an engine restart;
+reset session requires confirmation and clears credentials; no credential appears in logs
+(verified by a log-scrubbing test).
+
+---
+
+### PHASE 5 — Messaging engine (single sends)
+
+Tasks:
+
+1. Message intent API: `POST /api/v1/messages/send-{text,image,video,document,location}` with the
+   full validation chain from the prompt §19 steps 1–13 (auth → key → permission → subscription
+   → quota → device ownership → consent/suppression → payload → id → persist → dispatch →
+   `QUEUED` response).
+2. `messages`, `message_status_history`, `message_media` migrations; media to object storage with
+   magic-byte + MIME + size validation.
+3. Rust gateway: intent ingestion, idempotency, device gate, dispatch to engine, event
+   application, `SENT` on documented evidence only.
+4. Inbound pipeline: `messages.upsert` → normalizer → Rust → Laravel → conversation/message rows
+   → realtime → webhook outbox.
+5. Status ladder enforcement: `SENT` only; `DELIVERED`/`READ` only if O3/O4 closed, otherwise
+   `null` + `delivered_supported: false`.
+6. Message list/detail/retry endpoints; retry only for non-ambiguous failures.
+
+Exit criteria: every documented message type sends; inbound messages appear in the inbox in
+under 2s; a rejected send produces `FAILED` with a documented reason; ambiguous outcomes produce
+`UNKNOWN` and a reconciliation task, never a retry.
+
+---
+
+### PHASE 6 — Campaign system (the core feature)
+
+Tasks in order — each depends on the previous:
+
+**6.1 Campaign CRUD + lifecycle**
+`campaigns`, `campaign_devices`, `campaign_schedules`, `campaign_runs`, `campaign_events`
+migrations. States: `DRAFT → SCHEDULED → PREPARING → QUEUED → RUNNING → (PAUSING) → PAUSED →
+COMPLETED | CANCELLED | FAILED`. Duplicate, archive, delete-draft. Every transition audited and
+emitted as an event.
+
+**6.2 Audience + materialization**
+Contact/group/segment/manual/CSV/XLSX import with the full validation list (phone format,
+normalization, size, MIME, duplicate detection, rejected-row review, import summary).
+Materialization writes one `campaign_recipients` row per recipient with a **fixed `device_id`**
+and a deterministic `position`, enforcing `UNIQUE (campaign_run_id, phone_e164)`. Opt-out and
+suppression filtering is applied by the same SQL view used by the preview count, so preview and
+materialization cannot disagree. Auto-distribution is opt-in and still writes a concrete
+`device_id`.
+
+**6.3 Composer + personalization**
+Type list generated from `BAILEYS_API_REFERENCE.md` §6.1 (so unsupported types cannot appear).
+Variables `{{name}}`, `{{first_name}}`, `{{phone}}`, `{{company}}`, `{{custom}}` with
+preview-against-a-real-sample-contact. Unresolved placeholders **block** the send with a
+per-recipient `SKIPPED` reason; never sent literally.
+
+**6.4 Scheduler + per-device lanes** (`ARCHITECTURE.md` §6, normative)
+- `device_queue_state` with the one-active-lane-per-device unique index.
+- Lane supervisor loop (250ms, sharded) + reconciler loop (5s).
+- Lease acquisition and recipient claim, both `FOR UPDATE SKIP LOCKED`.
+- Delay sampling for `FIXED`/`RANGE`, persisted per attempt, deterministic on replay.
+- `next_eligible_at = completed_at + interval`, first recipient immediate.
+- Priority bands: retry band → main band.
+- Gate order: device connected → run running → daily quota → quiet hours → expiration → account
+  health.
+- Backpressure: per-lane in-flight cap, per-device token bucket, per-tenant cap, engine circuit
+  breaker.
+
+**6.5 Controls**
+Pause, resume, cancel, retry-eligible-failures — all operating on the real queue (never
+frontend-only). `PAUSING` is a real state: no new claims, in-flight attempts complete and are
+recorded. Cancel leaves in-flight attempts to finish (aborting mid-flight creates ambiguity).
+
+**6.6 Recipient tracking + statistics**
+`campaign_recipient_attempts`, `campaign_statistics` (recomputed, never blindly incremented),
+recipient log with the full field list and every filter, CSV export.
+
+**6.7 Preview + estimate**
+Eligible count, devices, per-device interval, per-lane span, summed estimate, quiet hours, daily
+limits, excluded contacts, new-chat quota impact. Labelled approximate, never a guarantee.
+
+**6.8 Realtime campaign progress**
+`tenant.{id}.campaigns` events with `seq`; progress computed from persisted rows.
+
+Exit criteria: every item in §7 below passes.
+
+---
+
+### PHASE 7 — Realtime infrastructure
+
+Tasks: Reverb setup; private channel authorization per tenant/platform; event envelope with
+`event_id`/`seq`/`version`; gap detection + REST re-sync; reconnect replay from a short Redis
+stream; realtime surfaces for devices, campaigns, messages, API monitoring, webhook monitoring,
+infrastructure health.
+
+Exit criteria: a client that disconnects for 30s reconnects and converges to the authoritative
+state; a forged channel subscription is rejected; no tenant sees another tenant's channel.
+
+---
+
+### PHASE 8 — Public REST API
+
+Tasks: all endpoints in the prompt's list (devices, messages, campaigns, contacts, webhooks,
+api-keys, analytics); API key generation/revocation/rotation/permissions/expiry/IP allowlist/
+last-used/usage; hashed secrets with one-time display; rate limiting; pagination/filter/sort;
+idempotency; OpenAPI 3.1 generated from the actual contract; interactive explorer in the
+dashboard.
+
+Exit criteria: every documented endpoint has a passing contract test; OpenAPI validates and
+matches responses; a revoked key gets 401; an out-of-scope key gets 403; replaying an
+idempotency key returns the original response.
+
+---
+
+### PHASE 9 — Webhooks
+
+Tasks: subscription CRUD + test endpoint; HMAC-SHA256 signing (`X-Webhook-ID`,
+`X-Webhook-Timestamp`, `X-Webhook-Signature`); transactional outbox; delivery workers with
+exponential backoff; delivery history; manual retry; DLQ; duplicate-event protection; SSRF
+defence (scheme allowlist, DNS pinning + re-validation, private/reserved range blocking,
+redirect re-validation, egress-proxy enforcement).
+
+Exit criteria: signature verifies with the published algorithm; SSRF test suite blocks
+`127.0.0.1`, `10/8`, `169.254/16`, `::1`, `file://`, and a redirect-to-private; a failed
+endpoint lands in the DLQ after the backoff ladder.
+
+---
+
+### PHASE 10 — Customer dashboard
+
+Tasks: overview, device manager, campaign manager (wizard: info → devices → audience → composer →
+sending config → review), contact manager, inbox, templates, webhooks, API keys, API logs,
+analytics, settings, team management, billing. Every control wired to a real endpoint. Dark/light,
+responsive, no horizontal overflow, no gradient.
+
+Exit criteria: every page has real data or a real empty state; every button performs a real
+action; mobile pass at 375px; `gradient` lint clean.
+
+---
+
+### PHASE 11 — Admin dashboard
+
+Tasks: platform overview (real metrics), tenant management (create/edit/suspend/reactivate),
+plan management, subscription/billing views, usage inspection, platform monitoring (real service
+health), system settings, maintenance mode, global quotas/rate limits, announcements, audit log
+browser. `platform_support` sees no customer secrets; every admin read of tenant data is audited.
+
+---
+
+### PHASE 12 — Automation builder + SDKs
+
+Tasks: workflow CRUD with versioning; triggers (inbound, keyword, contact created, campaign event,
+webhook event, schedule); actions (send text/media, tag, update attribute, webhook, assign
+conversation, wait, route); visual builder with drag-drop; execution history; loop prevention
+(max depth + visited-set); execution limits; pause/resume. SDKs: TypeScript, PHP, Python with
+auth, devices, messages, campaigns, contacts, webhooks, error handling, request ids, timeouts.
+
+---
+
+### PHASE 13 — Security hardening + full test sweep
+
+Tasks: OWASP review per surface; dependency audit; secret scanning in CI; rate-limit verification;
+CSRF/XSS/SQLi/SSRF regression suites; session-credential log scrub test; permission matrix test
+across every role; tenant isolation re-run with new endpoints; performance tests (lane throughput,
+API latency p95, DB under 1M recipients); queue stress (10k recipients, 5 devices, restart
+mid-run); scheduler recovery tests; end-to-end run of the prompt's 18-step workflow with mocked
+WhatsApp.
+
+---
+
+### PHASE 14 — Production deployment
+
+Tasks: production Dockerfiles (multi-stage, non-root, read-only rootfs where possible), production
+compose, Nginx vhosts + TLS (Let's Encrypt, auto-renew), env templates with no secrets committed,
+migration/rollback scripts, backup + restore scripts (DB, engine volume, object storage) with a
+tested restore, log rotation, monitoring stack, restart-policy verification, VPS reboot recovery
+test, deployment + rollback documentation.
+
+Exit criteria: a fresh VPS deploys from scratch in one documented sequence; reboot recovery
+verified; a restore from backup verified; no internal port published; TLS A-grade.
+
+---
+
+## 4. Campaign scheduling test matrix (Phase 6 gate)
+
+The prompt's 14 critical tests, plus the ones this design adds. Each is an automated test that
+fails the build.
+
+| # | Test | Asserts |
+|---|---|---|
+| C1 | First recipient immediate | With a 15s interval and 10 recipients, attempt #1's `dispatch_at` is within 1s of lane ready time |
+| C2 | Next recipient respects interval | attempt #2 `dispatch_at - attempt #1 completed_at >= 15000ms - tolerance` |
+| C3 | No pre-start delay | Campaign start → first dispatch latency < 2s, i.e. the interval is **not** applied before the campaign |
+| C4 | Devices independent | 3 devices with 10s/20s/30s: each lane's observed inter-attempt gaps match its own config ±5%; lane A never influences lane B |
+| C5 | No shared state across campaigns | Two campaigns on disjoint devices: pausing one leaves the other's cadence untouched; the second's counters are its own |
+| C6 | Pause prevents dispatch | After pause, zero new attempt rows for 2× interval |
+| C7 | Resume restores state | After resume, next dispatch = `max(persisted_next_eligible_at, now)`; cursor is unchanged; no duplicate recipients |
+| C8 | Cancel prevents dispatch | After cancel, zero new attempts; remaining recipients `CANCELLED`; in-flight attempt completes and is recorded |
+| C9 | Restart preserves progress | Kill the scheduler mid-run, restart: no duplicate send, cursor preserved, `next_eligible_at` honored, no burst catch-up |
+| C10 | Duplicate recipients prevented | Import with duplicates → one `campaign_recipients` row per number (`UNIQUE` violation caught and reported, not silently merged) |
+| C11 | Duplicate dispatch prevented | Two scheduler workers race the same lane: exactly one attempt row per `(recipient, attempt_number)`; the loser skips |
+| C12 | Retry follows safe rules | Retryable failure → `RETRY_READY` with backoff; ambiguous → `UNKNOWN` + reconciliation task, **zero** automatic retries |
+| C13 | Opt-out excluded | Opted-out/suppressed contacts never enter `campaign_recipients`; preview count equals materialized count |
+| C14 | Realtime matches persisted | Broadcast progress equals a fresh `GROUP BY` over `campaign_recipients` at every checkpoint |
+| C15 | Interval measured from completion | A deliberately slow attempt (simulated 8s) pushes the next dispatch to `completed_at + interval`, not `dispatch_at + interval` |
+| C16 | Fixed vs range | `FIXED` → every `interval_applied_ms` equals config; `RANGE` → every value within bounds, and replay after restart reproduces the persisted values |
+| C17 | Millisecond precision | A 250ms interval yields observed gaps ≥ 250ms and ≤ 250ms + dispatch latency |
+| C18 | Daily quota | Quota of 100 with 150 recipients: exactly 100 attempts on day 1, lane holds, 50 on day 2 |
+| C19 | Quiet hours | With a quiet window starting in 30s, no attempt row is created inside the window; the lane resumes at window end |
+| C20 | One lane per device | Two campaigns targeting the same device: the second waits (`QUEUED`) until the first's lane releases; the unique index holds under concurrency |
+| C21 | Disconnect mid-run | Device disconnects: lane → `PAUSED_DEVICE`, no dispatch, reconnect → resumes at `max(next_eligible_at, now)`, progress intact |
+| C22 | Ambiguous outcome | Simulated "accepted, no outcome": `UNKNOWN` + reconciliation, and the operator override is audited |
+| C23 | Dashboard refresh | Repeated progress reads (1000×) change no scheduling column |
+| C24 | Lease expiry | A worker killed holding a lease: the reconciler returns the lane to the pool within one lease period, without duplicating the in-flight attempt |
+
+Tolerance policy: timing assertions allow `+50ms` scheduling jitter plus measured dispatch
+latency; they never allow a *shortfall* (a gap shorter than configured).
+
+---
+
+## 5. Test strategy summary
+
+| Layer | Tooling | Coverage target |
+|---|---|---|
+| Laravel unit + feature | Pest/PHPUnit | auth, RBAC, tenancy, campaigns, billing, webhooks, API |
+| Laravel tenant isolation | dedicated suite | every route × cross-tenant attempt |
+| Rust unit | `cargo test` | delay math, classification, backoff, claim SQL |
+| Rust integration | `tokio::test` + real Postgres/Redis (testcontainers) | lanes, leases, recovery, idempotency, C1–C24 |
+| Node adapter | Vitest against the adapter interface | state machine, event normalization, capability errors |
+| Node ↔ engine | mock WhatsApp server | full send/inbound lifecycle without a real account |
+| Frontend | Vitest + Testing Library + Playwright | forms, tables, permissions, responsive, realtime sync, no-gradient |
+| E2E | Playwright + mocked WhatsApp | the prompt's 18-step workflow |
+
+**Real WhatsApp integration tests** are manual, explicitly authorized, run against a dedicated
+test number, and recorded in the observation ledger. They are never part of CI.
+
+---
+
+## 6. Risk register
+
+| Risk | Likelihood | Impact | Mitigation |
+|---|---|---|---|
+| QR payload shape never documented | High | QR login blocked | Pairing-code is primary; QR gated behind O1; no fake QR |
+| Delivery/read receipt shapes never documented | High | `DELIVERED`/`READ` unavailable | Stop at `SENT`; report `null` with `delivered_supported: false`; never infer |
+| Account limitation/ban during testing | Medium | Test device lost | Dedicated test number, conservative intervals, health-signal stops, no bulk tests on real accounts |
+| Package upgrade breaks the adapter | Medium | Build failure | Exact version pin, lockfile, contract tests, upgrade checklist |
+| Rust scheduler correctness under crash | Medium | Duplicate/lost sends | Lease + claim + unique attempt index + reconciler + C9/C11/C24 |
+| Two workers on one socket | Medium | Session corruption | Redis device lease; worker refuses a second socket |
+| Campaign volume overwhelms Postgres | Medium | Slow claims | Cursor window in Redis, `FOR UPDATE SKIP LOCKED`, partial indexes, hash partitioning for huge runs |
+| Tenant data leak | Low | Critical | Three-layer isolation + adversarial suite + audit |
+| Webhook SSRF | Low | Critical | DNS pinning, range blocking, redirect re-validation, egress proxy |
+| Scope creep into unproven features | High | Fake functionality | Capability list generated from the API reference; unsupported → typed error |
+
+---
+
+## 7. Definition of done (project level)
+
+Mirrors the prompt's §30, restated as verifiable gates:
+
+- **Infrastructure:** all services start; migrations run; compose deployment works; health and
+  readiness endpoints report truthfully; reboot recovery verified.
+- **Auth:** registration, login, RBAC, and tenant isolation all pass automated tests.
+- **WhatsApp:** documented authentication works on a real device; documented sends work; inbound
+  events work; every unsupported capability returns a typed error and is documented.
+- **Campaign:** C1–C24 pass; the 18-step E2E workflow passes with a mocked engine.
+- **Realtime:** device, campaign, message, API, and webhook updates arrive; reconnect converges.
+- **API:** every endpoint works; OpenAPI matches; keys, scopes, rate limits, idempotency verified.
+- **Security:** OWASP suites pass; no secret in any log or response; SSRF blocked; consent
+  enforced.
+- **Dashboard:** every page real; mobile pass; dark mode; no gradient; no inert control.
+
+Until every gate is verified, this file must not claim production readiness.
+
+---
+
+## 8. Progress log
+
+### Phase 0 — Design baseline (complete)
+
+Completed: repository inspection; official documentation review; architecture; database schema;
+Baileys API reference; Baileys limitations; scheduling semantics; test matrix; risk register.
+
+Implemented files: `ARCHITECTURE.md`, `DATABASE.md`, `DEVELOPMENT_PLAN.md`,
+`docs/BAILEYS_API_REFERENCE.md`, `docs/BAILEYS_LIMITATIONS.md`.
+
+Database changes: none (design only).
+API changes: none (shapes designed only).
+Tests executed: none (no code).
+Known limitations: the two documentation gaps in `BAILEYS_LIMITATIONS.md` L1.1 (QR shape) and
+L4 (delivery/read receipt shapes) block those features until the observation ledger entries close.
+Remaining work: Phases 1–14.
+Next phase: **Phase 1 — Foundation.**
+
+### PHASE 1 — Foundation (monorepo + infra skeleton) — **complete**
+
+```
+PHASE 1 — Foundation
+Completed features:
+  Monorepo scaffold per ARCHITECTURE.md §3 with npm workspaces; four Rust crates in a
+  Cargo workspace; Laravel 13 + Sanctum; two Next.js apps; compose for dev and prod;
+  CI with eight gates. Every service boots, connects to Postgres and Redis, and reports
+  truthful probes. Verified live, not assumed (see Tests executed).
+
+  The cross-service HMAC scheme is implemented three times — PHP, Rust, Node — and all
+  three assert the same published vector, so a drift fails a suite instead of failing
+  in production.
+
+Implemented files:
+  Root: package.json (workspaces), Makefile (21 targets), .env.example, .gitignore,
+    .dockerignore, README.md, docker-compose.yml, docker-compose.dev.yml
+  infrastructure/docker/: laravel-core.Dockerfile, laravel-core.dev.Dockerfile,
+    whatsapp-engine.Dockerfile, rust-service.Dockerfile, frontend.Dockerfile,
+    php-production.ini, php-development.ini
+  infrastructure/nginx/: default.conf.template, dev.conf.template
+  infrastructure/postgres/: init-dev.sql
+  .github/workflows/ci.yml
+  scripts/no-gradient.mjs                       (gradient gate, verified to catch a violation)
+  packages/shared-types/                        (canonical cross-service contract)
+  packages/design-tokens/                       (exact palette, light + dark, no gradient token)
+  packages/api-contracts/                       (OpenAPI 3.1 assembled from fragments)
+  services/laravel-core/: config/elena.php, config/logging.php (json channel),
+    app/Support/{ApiResponse,ErrorCode,HealthProbe,InternalSigner}.php,
+    app/Exceptions/{ApiException,UnsupportedCapabilityException,ApiExceptionRenderer}.php,
+    app/Http/Middleware/AssignRequestId.php, app/Http/Controllers/HealthController.php,
+    routes/api.php, bootstrap/app.php
+  services/rust-gateway/crates/shared/src/: config.rs, auth.rs, error.rs, health.rs,
+    telemetry.rs, service.rs, lib.rs
+  services/rust-gateway/crates/gateway/src/: main.rs, lib.rs, app.rs, auth_layer.rs, body.rs
+  services/rust-gateway/crates/{scheduler,events,webhooks}/src/main.rs
+  services/whatsapp-engine/: src/{config,logger,server,health,version}.ts,
+    src/auth/internal.ts, src/types/adapter.ts, src/adapters/elaina-baileys.adapter.ts
+    (interface only — every method returns UnsupportedCapability), eslint.config.mjs,
+    scripts/check-adapter-imports.mjs
+  apps/dashboard/: app/{layout,page}.tsx, app/globals.css, lib/api.ts, components/{ui,system-status}.tsx
+  apps/admin/: app/{layout,page}.tsx, lib/api.ts, components/{ui,platform-status}.tsx
+
+Database changes:
+  None. The four Laravel framework migrations (users, cache, jobs, personal_access_tokens)
+  exist; the schema probe reports them. Domain tables arrive in Phases 3–6.
+
+API changes:
+  GET /api/v1/health    — liveness, no dependency access
+  GET /api/v1/ready     — real DB, cache, Redis, and schema round trips; 503 when any fails
+  GET /api/v1/version   — service, version, PHP, Laravel, environment
+  Rust services: GET /healthz, /readyz, /version on each of the four binaries
+  Engine: GET /healthz, /readyz, /version, plus typed-refusal stubs for every device route
+  Internal: GET /internal/v1/whoami on the gateway (proves the signed auth boundary end to end)
+  OpenAPI 3.1 document generated at packages/api-contracts/openapi.json and CI-checked for drift.
+
+Tests executed:
+  Node (Vitest)     4 files, 32 tests — config resolution, HMAC verify, server routing,
+                    cross-language signature vector
+  PHP (PHPUnit)     3 files, 31 tests — health probes, error envelope, request-id middleware,
+                    InternalSigner, signature parity
+  Rust (cargo test) 4 files, 36 tests — HMAC + tamper/replay/rotation, cross-language vector,
+                    config resolution/validation, gateway HTTP surface over Tower oneshot
+  Guards            no-gradient (20 files), adapter-imports (9 files), OpenAPI validation
+  Linters           ESLint (engine), Pint (PHP), rustfmt + clippy -D warnings
+  Live verification every service started against real Postgres 16 and Redis 7 and probed:
+                    Laravel /ready reported database, redis, cache, schema (4 migrations)
+                    all four Rust services returned 200 with both dependencies ok
+                    a Docker-built gateway image ran and probed both dependencies
+                    PHP-signed -> Node-verified call returned a typed capability refusal
+                    (404/422, not 401), proving the signature verified across languages
+
+Test results:
+  All green. 99 automated tests (32 + 31 + 36), 0 failures, 0 ignored, 0 flakes.
+  Three real defects were found and fixed during the phase, each by a test or a probe:
+    1. The auth middleware wrapped the router fallback, so an unknown path answered 401
+       instead of 404 — a caller could not distinguish "no such route" from "authenticate".
+       Fixed by using `route_layer`, which applies only to routes that exist.
+    2. The Rust Docker image silently shipped the `fn main() {}` placeholder: Docker
+       preserves copy timestamps, so the real sources were older than the stubs and cargo
+       concluded nothing had changed. The image looked healthy at 404 KB. Fixed by touching
+       the sources and adding a `--version` build gate that fails on a placeholder binary.
+    3. The Dockerfile pinned rust:1.83 while the dependency graph needs edition-2024
+       support (Cargo 1.85+); `--locked` plus a pinned rust-toolchain.toml now make the
+       image and the host agree exactly.
+
+Known limitations:
+  - The engine reports zero WhatsApp capabilities: every adapter method returns
+    UNSUPPORTED_CAPABILITY. This is correct for Phase 1 — the package is not yet a
+    dependency and no capability is claimed before it is implemented and observed.
+  - QR login, delivery receipts, read receipts, and account-health signals are false in
+    the capability document (BAILEYS_LIMITATIONS.md L1.1, L4; ledger O1/O3/O4).
+  - BROADCAST_CONNECTION is `log`: Reverb is configured in compose but the realtime
+    transport is wired in Phase 7.
+  - `packages/sdk` and `packages/api-contracts` path coverage beyond the health surface
+    are Phase 8/12.
+
+Remaining work:
+  Phase 2 onward. Nothing from Phase 1 is deferred.
+
+Next phase: PHASE 2 — WhatsApp documentation, adapter, and the observation ledger.
+```
+
+### Phase 2 … 14
+
+*(empty — to be filled at the end of each phase with the report format below)*
+
+---
+
+## 9. Per-phase report format (required)
+
+```
+PHASE N — <name>
+Completed features:      …
+Implemented files:       …
+Database changes:        … (migrations, indexes, policies)
+API changes:             … (endpoints, contracts)
+Tests executed:          … (suites, counts)
+Test results:            … (pass/fail, known flakes)
+Known limitations:       … (with BAILEYS_LIMITATIONS.md entry ids)
+Remaining work:          …
+Next phase:              …
+```
+
+A phase with an unresolved critical failure is not marked complete.

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shared",
+    "crates/gateway",
+    "crates/scheduler",
+    "crates/events",
+    "crates/webhooks",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+# The transitive dependency graph requires edition-2024 support (Cargo 1.85+),
+# so the honest minimum is what the lockfile actually needs.
+rust-version = "1.85"
+license = "proprietary"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "time"] }
+axum = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono", "json"] }
+redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+subtle = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

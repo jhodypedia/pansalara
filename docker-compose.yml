@@ -1,0 +1,277 @@
+# ---------------------------------------------------------------------------
+# Production compose.
+#
+# Ports: only the proxy publishes. Every other service is on the internal
+# network with no host port mapping, so `docker ps` shows exactly one entry
+# reachable from outside.
+#
+# Every service has a real health check and a restart policy. A service that
+# cannot reach its dependencies fails its health check and is restarted rather
+# than serving errors.
+# ---------------------------------------------------------------------------
+
+x-rust-env: &rust-env
+  APP_ENV: production
+  DATABASE_URL: postgres://${POSTGRES_USER:-elena}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-elena}
+  REDIS_URL: redis://redis:6379
+  ELENA_INTERNAL_KEY_ID: ${ELENA_INTERNAL_KEY_ID:?ELENA_INTERNAL_KEY_ID is required}
+  ELENA_INTERNAL_KEY_SECRET: ${ELENA_INTERNAL_KEY_SECRET:?ELENA_INTERNAL_KEY_SECRET is required}
+  ELENA_INTERNAL_REPLAY_WINDOW_MS: ${ELENA_INTERNAL_REPLAY_WINDOW_MS:-300000}
+  RUST_LOG: ${RUST_LOG:-info}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-elena}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-elena}
+      # Deterministic collation keeps index ordering stable across hosts.
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-elena} -d ${POSTGRES_DB:-elena}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks: [internal]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks: [internal]
+
+  laravel-core:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/laravel-core.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_KEY: ${APP_KEY:?APP_KEY is required}
+      APP_URL: https://${ELENA_API_HOST:?ELENA_API_HOST is required}
+      LOG_CHANNEL: json
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: ${POSTGRES_DB:-elena}
+      DB_USERNAME: ${POSTGRES_USER:-elena}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_CLIENT: phpredis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      CACHE_STORE: redis
+      QUEUE_CONNECTION: redis
+      SESSION_DRIVER: redis
+      BROADCAST_CONNECTION: ${BROADCAST_CONNECTION:-log}
+      GATEWAY_URL: http://rust-gateway:7200
+      ENGINE_URL: http://whatsapp-engine:7100
+      GATEWAY_KEY_ID: ${ELENA_INTERNAL_KEY_ID}
+      GATEWAY_KEY_SECRET: ${ELENA_INTERNAL_KEY_SECRET}
+      ENGINE_KEY_ID: ${ENGINE_INTERNAL_KEY_ID:-dev}
+      ENGINE_KEY_SECRET: ${ENGINE_INTERNAL_KEY_SECRET:?ENGINE_INTERNAL_KEY_SECRET is required}
+      ELENA_INTERNAL_KEY_ID: ${ELENA_INTERNAL_KEY_ID}
+      ELENA_INTERNAL_KEY_SECRET: ${ELENA_INTERNAL_KEY_SECRET}
+      ELENA_ENFORCE_RLS: "true"
+    volumes:
+      - laravel-storage:/var/www/html/storage
+    healthcheck:
+      test: ["CMD-SHELL", "php -r \"exit(@fsockopen('127.0.0.1',9000)?0:1);\""]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks: [internal]
+
+  whatsapp-engine:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/whatsapp-engine.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      NODE_ENV: production
+      ENGINE_HOST: 0.0.0.0
+      ENGINE_PORT: "7100"
+      ENGINE_LOG_LEVEL: ${ENGINE_LOG_LEVEL:-info}
+      ENGINE_DATA_DIR: /var/lib/elena/engine
+      ENGINE_SESSION_KEY: ${ENGINE_SESSION_KEY:?ENGINE_SESSION_KEY is required}
+      ENGINE_INTERNAL_KEY_ID: ${ENGINE_INTERNAL_KEY_ID:-dev}
+      ENGINE_INTERNAL_KEY_SECRET: ${ENGINE_INTERNAL_KEY_SECRET:?ENGINE_INTERNAL_KEY_SECRET is required}
+      ENGINE_LIVE_CONNECTIONS: ${ENGINE_LIVE_CONNECTIONS:-false}
+      DATABASE_URL: postgres://${POSTGRES_USER:-elena}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-elena}
+      REDIS_URL: redis://redis:6379
+    volumes:
+      - engine-data:/var/lib/elena/engine
+    networks: [internal]
+
+  rust-gateway:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/rust-service.Dockerfile
+      args: { SERVICE: gateway }
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      <<: *rust-env
+      SERVICE_HOST: 0.0.0.0
+      SERVICE_PORT: "7200"
+      ENGINE_URL: http://whatsapp-engine:7100
+      ENGINE_KEY_ID: ${ENGINE_INTERNAL_KEY_ID:-dev}
+      ENGINE_KEY_SECRET: ${ENGINE_INTERNAL_KEY_SECRET}
+    networks: [internal]
+
+  rust-scheduler:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/rust-service.Dockerfile
+      args: { SERVICE: scheduler }
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      <<: *rust-env
+      SERVICE_HOST: 0.0.0.0
+      SERVICE_PORT: "7201"
+    networks: [internal]
+
+  rust-events:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/rust-service.Dockerfile
+      args: { SERVICE: events }
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      <<: *rust-env
+      SERVICE_HOST: 0.0.0.0
+      SERVICE_PORT: "7202"
+    networks: [internal]
+
+  rust-webhooks:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/rust-service.Dockerfile
+      args: { SERVICE: webhooks }
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      <<: *rust-env
+      SERVICE_HOST: 0.0.0.0
+      SERVICE_PORT: "7203"
+    networks: [internal]
+
+  queue-worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/laravel-core.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      laravel-core: { condition: service_healthy }
+    command: ["php", "artisan", "queue:work", "--tries=3", "--max-time=3600", "--sleep=1"]
+    environment:
+      APP_ENV: production
+      APP_KEY: ${APP_KEY}
+      DB_HOST: postgres
+      DB_USERNAME: ${POSTGRES_USER:-elena}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_HOST: redis
+      CACHE_STORE: redis
+      QUEUE_CONNECTION: redis
+      LOG_CHANNEL: json
+    volumes:
+      - laravel-storage:/var/www/html/storage
+    healthcheck:
+      test: ["CMD-SHELL", "php artisan queue:monitor default --max=1000 >/dev/null 2>&1 || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks: [internal]
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/frontend.Dockerfile
+      args:
+        APP: dashboard
+        NEXT_PUBLIC_API_URL: https://${ELENA_API_HOST}/api/v1
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+    networks: [internal]
+
+  admin:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/frontend.Dockerfile
+      args:
+        APP: admin
+        NEXT_PUBLIC_API_URL: https://${ELENA_API_HOST}/api/v1
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+    networks: [internal]
+
+  proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      laravel-core: { condition: service_healthy }
+      dashboard: { condition: service_started }
+      admin: { condition: service_started }
+    environment:
+      ELENA_API_HOST: ${ELENA_API_HOST}
+      ELENA_DASHBOARD_HOST: ${ELENA_DASHBOARD_HOST}
+      ELENA_ADMIN_HOST: ${ELENA_ADMIN_HOST}
+      NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx/conf.d
+    volumes:
+      - ./infrastructure/nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "80:80"
+    healthcheck:
+      test: ["CMD-SHELL", "nginx -t || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    networks: [internal, edge]
+
+networks:
+  # `internal` has no route to the internet for inbound traffic: no published
+  # ports at all. Services may still make outbound calls (package registries,
+  # webhook targets) through Docker's NAT.
+  internal:
+    driver: bridge
+  edge:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  redis-data:
+  laravel-storage:
+  engine-data:

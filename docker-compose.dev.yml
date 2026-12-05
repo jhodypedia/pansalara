@@ -1,0 +1,337 @@
+# ---------------------------------------------------------------------------
+# Development compose.
+#
+# Same topology and the same port policy as production (only the proxy
+# publishes), but with source bind-mounts and hot reload:
+#   - Laravel: `php artisan serve` with the app directory mounted
+#   - Next.js: `next dev`
+#   - Engine: `tsx watch`
+#   - Rust: `cargo watch` rebuild+restart
+#
+# Reaching a service directly is a deliberate `docker compose exec` or a
+# temporary port mapping on your own machine; the committed file keeps the
+# production port policy so a bug that depends on a published port shows up in
+# development too.
+#
+#   docker compose -f docker-compose.dev.yml up --build
+#   open http://localhost:8080        (dashboard)
+#   open http://localhost:8080/api/v1/health  -> use the api vhost instead
+#
+# Hostnames are simple `.localhost` names, which resolve without /etc/hosts.
+# ---------------------------------------------------------------------------
+
+x-rust-env: &rust-env
+  APP_ENV: development
+  RUST_LOG: ${RUST_LOG:-debug}
+  DATABASE_URL: postgres://${POSTGRES_USER:-elena}:${POSTGRES_PASSWORD:-elena_dev_password}@postgres:5432/${POSTGRES_DB:-elena}
+  REDIS_URL: redis://redis:6379
+  ELENA_INTERNAL_KEY_ID: ${ELENA_INTERNAL_KEY_ID:-dev}
+  ELENA_INTERNAL_KEY_SECRET: ${ELENA_INTERNAL_KEY_SECRET:-dev-secret}
+  ELENA_INTERNAL_REPLAY_WINDOW_MS: "300000"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-elena}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-elena_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-elena}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=C"
+    volumes:
+      - postgres-dev:/var/lib/postgresql/data
+      # The test database is created on first init so `make test` works without
+      # a manual createdb. Only runs when the volume is empty.
+      - ./infrastructure/postgres/init-dev.sql:/docker-entrypoint-initdb.d/10-init-dev.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-elena} -d ${POSTGRES_DB:-elena}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-elena}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-elena_dev_password}
+    volumes:
+      - minio-dev:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks: [internal]
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio: { condition: service_healthy }
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set elena http://minio:9000 $${MINIO_ROOT_USER:-elena} $${MINIO_ROOT_PASSWORD:-elena_dev_password} &&
+      mc mb --ignore-existing elena/elena-media &&
+      echo 'minio bucket ready'
+      "
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-elena}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-elena_dev_password}
+    restart: "no"
+    networks: [internal]
+
+  laravel-core:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/laravel-core.dev.Dockerfile
+    restart: unless-stopped
+    working_dir: /var/www/html
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    # Migrations run on boot so a schema change is applied before the server
+    # accepts traffic. `--force` is safe here because this is the dev database.
+    command: >
+      sh -c "
+      php artisan migrate --force &&
+      php artisan serve --host=0.0.0.0 --port=8000
+      "
+    environment: &laravel-dev-env
+      APP_ENV: local
+      APP_DEBUG: "true"
+      APP_KEY: ${APP_KEY:-base64:ZGV2LW9ubHkta2V5LWRvLW5vdC11c2UtaW4tcHJvZHVjdGlvbiE=}
+      APP_URL: http://api.localhost:8080
+      LOG_CHANNEL: json
+      LOG_LEVEL: debug
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: ${POSTGRES_DB:-elena}
+      DB_USERNAME: ${POSTGRES_USER:-elena}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-elena_dev_password}
+      REDIS_CLIENT: phpredis
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      CACHE_STORE: redis
+      QUEUE_CONNECTION: redis
+      SESSION_DRIVER: redis
+      BROADCAST_CONNECTION: log
+      GATEWAY_URL: http://rust-gateway:7200
+      ENGINE_URL: http://whatsapp-engine:7100
+      GATEWAY_KEY_ID: ${ELENA_INTERNAL_KEY_ID:-dev}
+      GATEWAY_KEY_SECRET: ${ELENA_INTERNAL_KEY_SECRET:-dev-secret}
+      ENGINE_KEY_ID: ${ENGINE_INTERNAL_KEY_ID:-dev}
+      ENGINE_KEY_SECRET: ${ENGINE_INTERNAL_KEY_SECRET:-dev-secret}
+      ELENA_INTERNAL_KEY_ID: ${ELENA_INTERNAL_KEY_ID:-dev}
+      ELENA_INTERNAL_KEY_SECRET: ${ELENA_INTERNAL_KEY_SECRET:-dev-secret}
+      ELENA_ENFORCE_RLS: "true"
+      FILESYSTEM_DISK: s3
+      AWS_ENDPOINT: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-elena}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-elena_dev_password}
+      AWS_BUCKET: elena-media
+      AWS_USE_PATH_STYLE_ENDPOINT: "true"
+      AWS_DEFAULT_REGION: us-east-1
+    volumes:
+      - ./services/laravel-core:/var/www/html
+    healthcheck:
+      test: ["CMD-SHELL", "php -r \"exit(@fsockopen('127.0.0.1',8000)?0:1);\""]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks: [internal]
+
+  queue-worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/laravel-core.dev.Dockerfile
+    restart: unless-stopped
+    working_dir: /var/www/html
+    depends_on:
+      laravel-core: { condition: service_healthy }
+    command: ["php", "artisan", "queue:work", "--tries=3", "--sleep=1"]
+    environment: *laravel-dev-env
+    volumes:
+      - ./services/laravel-core:/var/www/html
+    networks: [internal]
+
+  whatsapp-engine:
+    image: node:22-bookworm-slim
+    restart: unless-stopped
+    working_dir: /app/services/whatsapp-engine
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    command: >
+      sh -c "
+      npm install --no-audit --no-fund --silent &&
+      npm run dev -- --host 0.0.0.0 --port 7100
+      "
+    environment:
+      NODE_ENV: development
+      ENGINE_HOST: 0.0.0.0
+      ENGINE_PORT: "7100"
+      ENGINE_LOG_LEVEL: debug
+      ENGINE_DATA_DIR: /var/lib/elena/engine
+      ENGINE_SESSION_KEY: ${ENGINE_SESSION_KEY:-dev-session-key-not-for-production-use}
+      ENGINE_INTERNAL_KEY_ID: ${ENGINE_INTERNAL_KEY_ID:-dev}
+      ENGINE_INTERNAL_KEY_SECRET: ${ENGINE_INTERNAL_KEY_SECRET:-dev-secret}
+      ENGINE_LIVE_CONNECTIONS: "false"
+      DATABASE_URL: postgres://${POSTGRES_USER:-elena}:${POSTGRES_PASSWORD:-elena_dev_password}@postgres:5432/${POSTGRES_DB:-elena}
+      REDIS_URL: redis://redis:6379
+    volumes:
+      - ./:/app
+      - engine-node-modules:/app/node_modules
+      - engine-dev-data:/var/lib/elena/engine
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:7100/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    networks: [internal]
+
+  rust-gateway:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/rust-service.Dockerfile
+      args: { SERVICE: gateway }
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      <<: *rust-env
+      SERVICE_HOST: 0.0.0.0
+      SERVICE_PORT: "7200"
+      ENGINE_URL: http://whatsapp-engine:7100
+      ENGINE_KEY_ID: ${ENGINE_INTERNAL_KEY_ID:-dev}
+      ENGINE_KEY_SECRET: ${ENGINE_INTERNAL_KEY_SECRET:-dev-secret}
+    networks: [internal]
+
+  rust-scheduler:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/rust-service.Dockerfile
+      args: { SERVICE: scheduler }
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      <<: *rust-env
+      SERVICE_HOST: 0.0.0.0
+      SERVICE_PORT: "7201"
+    networks: [internal]
+
+  rust-events:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/rust-service.Dockerfile
+      args: { SERVICE: events }
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      <<: *rust-env
+      SERVICE_HOST: 0.0.0.0
+      SERVICE_PORT: "7202"
+    networks: [internal]
+
+  rust-webhooks:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/rust-service.Dockerfile
+      args: { SERVICE: webhooks }
+    restart: unless-stopped
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    environment:
+      <<: *rust-env
+      SERVICE_HOST: 0.0.0.0
+      SERVICE_PORT: "7203"
+    networks: [internal]
+
+  dashboard:
+    image: node:22-bookworm-slim
+    restart: unless-stopped
+    working_dir: /app/apps/dashboard
+    command: >
+      sh -c "cd /app && npm install --no-audit --no-fund --silent && cd apps/dashboard && npx next dev --hostname 0.0.0.0 --port 3000"
+    environment:
+      NODE_ENV: development
+      NEXT_TELEMETRY_DISABLED: "1"
+      NEXT_PUBLIC_API_URL: http://api.localhost:8080/api/v1
+    volumes:
+      - ./:/app
+      - dashboard-node-modules:/app/node_modules
+      - dashboard-next:/app/apps/dashboard/.next
+    networks: [internal]
+
+  admin:
+    image: node:22-bookworm-slim
+    restart: unless-stopped
+    working_dir: /app/apps/admin
+    command: >
+      sh -c "cd /app && npm install --no-audit --no-fund --silent && cd apps/admin && npx next dev --hostname 0.0.0.0 --port 3000"
+    environment:
+      NODE_ENV: development
+      NEXT_TELEMETRY_DISABLED: "1"
+      NEXT_PUBLIC_API_URL: http://api.localhost:8080/api/v1
+    volumes:
+      - ./:/app
+      - admin-node-modules:/app/node_modules
+      - admin-next:/app/apps/admin/.next
+    networks: [internal]
+
+  proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      laravel-core: { condition: service_healthy }
+      dashboard: { condition: service_started }
+      admin: { condition: service_started }
+    environment:
+      ELENA_API_HOST: api.localhost
+      ELENA_DASHBOARD_HOST: app.localhost
+      ELENA_ADMIN_HOST: admin.localhost
+      NGINX_ENVSUBST_OUTPUT_DIR: /etc/nginx/conf.d
+    volumes:
+      - ./infrastructure/nginx/dev.conf.template:/etc/nginx/templates/default.conf.template:ro
+    # The single published port in development.
+    ports:
+      - "8080:80"
+    networks: [internal, edge]
+
+networks:
+  internal:
+    driver: bridge
+  edge:
+    driver: bridge
+
+volumes:
+  postgres-dev:
+  minio-dev:
+  engine-dev-data:
+  engine-node-modules:
+  dashboard-node-modules:
+  admin-node-modules:
+  dashboard-next:
+  admin-next:

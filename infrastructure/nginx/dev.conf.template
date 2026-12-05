@@ -1,0 +1,82 @@
+# ---------------------------------------------------------------------------
+# Development vhosts.
+#
+# Same shape as production: every hostname reaches its service through the
+# proxy, and the proxy is the only published port. Hostnames end in
+# `.localhost`, which browsers resolve to 127.0.0.1 without /etc/hosts edits.
+#
+#   http://api.localhost:8080        -> Laravel
+#   http://app.localhost:8080        -> dashboard
+#   http://admin.localhost:8080      -> admin
+# ---------------------------------------------------------------------------
+
+upstream elena_api {
+    server laravel-core:8000;
+}
+
+upstream elena_dashboard {
+    server dashboard:3000;
+}
+
+upstream elena_admin {
+    server admin:3000;
+}
+
+server {
+    listen 80 default_server;
+    server_name _;
+    return 444;
+}
+
+server {
+    listen 80;
+    server_name api.localhost;
+
+    client_max_body_size 32m;
+
+    location / {
+        proxy_pass http://elena_api;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host:8080;
+        proxy_read_timeout 65s;
+    }
+}
+
+server {
+    listen 80;
+    server_name app.localhost;
+
+    location / {
+        proxy_pass http://elena_dashboard;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Next.js dev server needs its HMR websocket.
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+    }
+}
+
+server {
+    listen 80;
+    server_name admin.localhost;
+
+    location / {
+        proxy_pass http://elena_admin;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+    }
+}

@@ -1,0 +1,65 @@
+# ---------------------------------------------------------------------------
+# Docker build context filter.
+#
+# Without this, `COPY services/laravel-core ./` copies the host's `vendor/`
+# directory and `COPY . .` copies `node_modules/` and `target/` — hundreds of
+# megabytes of host-specific build output that would either break or silently
+# shadow the dependencies the image installs itself.
+# ---------------------------------------------------------------------------
+
+# Dependencies: always installed inside the image.
+node_modules
+**/node_modules
+vendor
+**/vendor
+
+# Rust build output. A host `target/` is incompatible with the container's
+# toolchain and is 1 GB+.
+target
+**/target
+
+# JS build output: rebuilt in the image.
+dist
+**/dist
+.next
+**/.next
+build
+**/build
+*.tsbuildinfo
+
+# Secrets: a `.env` must never enter an image layer.
+.env
+.env.*
+!.env.example
+!**/.env.example
+
+# WhatsApp session material — the most sensitive artefact this platform holds.
+*.session
+engine-data
+auth-state
+data/auth
+
+# VCS, editors, and OS noise.
+.git
+.gitignore
+.github
+.idea
+.vscode
+.DS_Store
+*.swp
+
+# Test and coverage output.
+coverage
+**/coverage
+.phpunit.result.cache
+**/.phpunit.cache
+
+# Logs and local databases.
+*.log
+*.sqlite
+*.sqlite3
+
+# Documentation and planning files are not needed at runtime.
+docs
+*.md
+!README.md

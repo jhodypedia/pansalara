@@ -1,0 +1,36 @@
+{
+  "name": "@elena/whatsapp-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Elena WhatsApp Engine \u2014 the only service that talks to the WhatsApp socket.",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "check:adapter": "node scripts/check-adapter-imports.mjs",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "@elena/shared-types": "*",
+    "fastify": "^5.6.2",
+    "pino": "^9.14.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.2",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4",
+    "eslint": "^9.39.5",
+    "@eslint/js": "^9.39.5",
+    "typescript-eslint": "^8.46.4"
+  }
+}

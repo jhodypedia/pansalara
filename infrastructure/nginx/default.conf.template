@@ -1,0 +1,103 @@
+# ---------------------------------------------------------------------------
+# Elena edge proxy.
+#
+# This is the ONLY container that publishes ports (80/443 in production, 8080
+# in development). Everything else is reachable solely over the internal
+# compose network, so no service can be hit without passing through here.
+# ---------------------------------------------------------------------------
+
+upstream elena_api {
+    server laravel-core:9000;
+}
+
+upstream elena_dashboard {
+    server dashboard:3000;
+}
+
+upstream elena_admin {
+    server admin:3000;
+}
+
+# Drop requests that do not carry a Host we serve. A public IP with a default
+# vhost answers every scan; a named vhost with `default_server` returning 444
+# does not.
+server {
+    listen 80 default_server;
+    server_name _;
+    return 444;
+}
+
+server {
+    listen 80;
+    server_name ${ELENA_API_HOST};
+
+    client_max_body_size 32m;
+
+    # Security headers. The app also sets these, but the edge must not depend on
+    # the app being reachable to be safe.
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header X-XSS-Protection "0" always;
+
+    # Health probes are answered by the app, not cached, and not logged.
+    location = /api/v1/health {
+        access_log off;
+        fastcgi_pass elena_api;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /var/www/html/public/index.php;
+        fastcgi_param REQUEST_URI $request_uri;
+    }
+
+    location / {
+        fastcgi_pass elena_api;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /var/www/html/public/index.php;
+        fastcgi_param PATH_INFO $fastcgi_path_info;
+        fastcgi_param HTTP_PROXY "";
+        fastcgi_read_timeout 65s;
+    }
+}
+
+server {
+    listen 80;
+    server_name ${ELENA_DASHBOARD_HOST};
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+
+    location / {
+        proxy_pass http://elena_dashboard;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # Next.js dev HMR + streaming responses.
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}
+
+server {
+    listen 80;
+    server_name ${ELENA_ADMIN_HOST};
+
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+
+    # The admin surface is staff-only; keep it out of search engines entirely.
+    add_header X-Robots-Tag "noindex, nofollow" always;
+
+    location / {
+        proxy_pass http://elena_admin;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+    }
+}

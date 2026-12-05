@@ -1,0 +1,10 @@
+[toolchain]
+# Pinned so the host, CI, and the Docker build agree exactly.
+#
+# 1.80 would be enough for our own code, but crates in the dependency graph
+# (zeroize via rustls, among others) require Cargo's edition-2024 support, which
+# landed in 1.85. Pinning one version everywhere means a dependency resolution
+# that works locally cannot fail in the image.
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,90 @@
+<?php
+
+/*
+|--------------------------------------------------------------------------
+| Elena platform configuration
+|--------------------------------------------------------------------------
+|
+| Values that are specific to this application (not framework defaults).
+| Everything here is read from the environment with an explicit default so a
+| missing variable never silently changes behaviour.
+|
+*/
+
+return [
+
+    /*
+    | The public prefix for resource ids (msg_, cmp_, dev_, …). Internal UUIDs
+    | never leave the platform; these prefixed ids are what customers see.
+    */
+    'public_id_prefix' => [
+        'tenant' => 'ten_',
+        'device' => 'dev_',
+        'message' => 'msg_',
+        'campaign' => 'cmp_',
+        'contact' => 'con_',
+        'api_key' => 'key_',
+        'webhook' => 'whk_',
+    ],
+
+    /*
+    | Internal service endpoints. Laravel never talks to WhatsApp directly; it
+    | calls the Rust gateway, which calls the Node engine.
+    */
+    'services' => [
+        'gateway' => [
+            'url' => env('GATEWAY_URL', 'http://rust-gateway:7200'),
+            'key_id' => env('GATEWAY_KEY_ID', 'dev'),
+            'key_secret' => env('GATEWAY_KEY_SECRET', 'dev-secret'),
+            'timeout_ms' => (int) env('GATEWAY_TIMEOUT_MS', 5000),
+        ],
+        'engine' => [
+            'url' => env('ENGINE_URL', 'http://whatsapp-engine:7100'),
+            'key_id' => env('ENGINE_KEY_ID', 'dev'),
+            'key_secret' => env('ENGINE_KEY_SECRET', 'dev-secret'),
+            'timeout_ms' => (int) env('ENGINE_TIMEOUT_MS', 30000),
+        ],
+    ],
+
+    /*
+    | Authentication of internal callers. The previous secret is accepted during
+    | a rotation window so a rolling deploy does not drop signed requests.
+    */
+    'internal_auth' => [
+        'keys' => array_filter([
+            env('ELENA_INTERNAL_KEY_ID', 'dev') => env('ELENA_INTERNAL_KEY_SECRET', 'dev-secret'),
+            env('ELENA_INTERNAL_KEY_ID_PREVIOUS', '') => env('ELENA_INTERNAL_KEY_SECRET_PREVIOUS', ''),
+        ], static fn ($secret, $id) => $id !== '' && $secret !== '', ARRAY_FILTER_USE_BOTH),
+        'replay_window_ms' => (int) env('ELENA_INTERNAL_REPLAY_WINDOW_MS', 300000),
+    ],
+
+    /*
+    | Tenant isolation. `enforce_rls` turns on the Postgres session variable that
+    | every row-level-security policy reads. It must stay on in every environment;
+    | the flag exists so a migration can run with it disabled deliberately.
+    */
+    'tenancy' => [
+        'enforce_rls' => (bool) env('ELENA_ENFORCE_RLS', true),
+        'setting_key' => 'elena.tenant_id',
+    ],
+
+    /*
+    | Device defaults applied when a tenant does not override them.
+    */
+    'devices' => [
+        'default_delay_ms' => (int) env('ELENA_DEFAULT_DELAY_MS', 15000),
+        'default_daily_quota' => (int) env('ELENA_DEFAULT_DAILY_QUOTA', 1000),
+    ],
+
+    /*
+    | Campaign scheduling floors. These mirror packages/shared-types so the API
+    | and the scheduler enforce the same bounds.
+    */
+    'scheduling' => [
+        'min_delay_ms' => 250,
+        'max_delay_ms' => 86400000,
+        'default_max_attempts' => 3,
+        'max_max_attempts' => 10,
+    ],
+
+];
