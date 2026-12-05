@@ -3,8 +3,12 @@
 use App\Http\Controllers\Auth\AccountController;
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\PasswordResetController;
+use App\Http\Controllers\Campaigns\CampaignController;
+use App\Http\Controllers\Contacts\ContactController;
+use App\Http\Controllers\Contacts\ContactImportController;
 use App\Http\Controllers\Devices\DeviceController;
 use App\Http\Controllers\HealthController;
+use App\Http\Controllers\Internal\InternalCampaignController;
 use App\Http\Controllers\Internal\InternalMessagingController;
 use App\Http\Controllers\Messages\MessageController;
 use App\Http\Controllers\NavigationController;
@@ -251,6 +255,136 @@ Route::prefix('v1')->group(function (): void {
                 ->middleware(['permission:message.send', 'permission:message.retry'])
                 ->name('retry');
         });
+
+        /*
+        | Campaigns.
+        |
+        | The lifecycle verbs are separate routes rather than a status field on
+        | `PATCH /campaigns/{id}`. A pause has different semantics from a cancel
+        | (in-flight attempts finish in both cases, but cancel settles the
+        | remaining recipients), and collapsing them into a status assignment
+        | would let a caller make a transition the lifecycle refuses.
+        */
+        Route::prefix('campaigns')->name('api.v1.campaigns.')->group(function (): void {
+            Route::get('/', [CampaignController::class, 'index'])
+                ->middleware('permission:campaign.view')
+                ->name('index');
+
+            Route::post('/', [CampaignController::class, 'store'])
+                ->middleware('permission:campaign.create')
+                ->name('store');
+
+            Route::get('/{campaign}', [CampaignController::class, 'show'])
+                ->middleware('permission:campaign.view')
+                ->name('show');
+
+            Route::put('/{campaign}', [CampaignController::class, 'update'])
+                ->middleware('permission:campaign.update')
+                ->name('update');
+
+            Route::delete('/{campaign}', [CampaignController::class, 'destroy'])
+                ->middleware('permission:campaign.delete')
+                ->name('destroy');
+
+            Route::post('/{campaign}/archive', [CampaignController::class, 'archive'])
+                ->middleware('permission:campaign.update')
+                ->name('archive');
+
+            Route::post('/{campaign}/duplicate', [CampaignController::class, 'duplicate'])
+                ->middleware('permission:campaign.create')
+                ->name('duplicate');
+
+            // Preview is a read: it counts an audience and estimates a duration
+            // without writing anything, so it needs `campaign.view` only.
+            Route::post('/{campaign}/preview', [CampaignController::class, 'preview'])
+                ->middleware('permission:campaign.view')
+                ->name('preview');
+
+            Route::post('/{campaign}/start', [CampaignController::class, 'start'])
+                ->middleware('permission:campaign.start')
+                ->name('start');
+
+            Route::post('/{campaign}/pause', [CampaignController::class, 'pause'])
+                ->middleware('permission:campaign.pause')
+                ->name('pause');
+
+            Route::post('/{campaign}/resume', [CampaignController::class, 'resume'])
+                ->middleware('permission:campaign.start')
+                ->name('resume');
+
+            Route::post('/{campaign}/cancel', [CampaignController::class, 'cancel'])
+                ->middleware('permission:campaign.cancel')
+                ->name('cancel');
+
+            Route::get('/{campaign}/recipients', [CampaignController::class, 'recipients'])
+                ->middleware('permission:campaign.view')
+                ->name('recipients');
+
+            // The recipient log is customer data leaving the platform, so it is
+            // gated on `contact.export` rather than `campaign.view` — viewing a
+            // campaign's progress is not the same permission as extracting the
+            // phone numbers it was sent to.
+            Route::get('/{campaign}/recipients/export', [CampaignController::class, 'exportRecipients'])
+                ->middleware('permission:contact.export')
+                ->name('recipients.export');
+
+            Route::get('/{campaign}/statistics', [CampaignController::class, 'statistics'])
+                ->middleware('permission:campaign.view')
+                ->name('statistics');
+
+            Route::get('/{campaign}/events', [CampaignController::class, 'events'])
+                ->middleware('permission:campaign.view')
+                ->name('events');
+        });
+
+        /*
+        | Contacts and audience imports.
+        |
+        | `contact.import` is separate from `contact.create` on purpose: an import
+        | writes thousands of rows and can overwrite a workspace's audience, which
+        | is a different risk from adding one contact by hand.
+        */
+        Route::prefix('contacts')->name('api.v1.contacts.')->group(function (): void {
+            Route::get('/', [ContactController::class, 'index'])
+                ->middleware('permission:contact.view')
+                ->name('index');
+
+            Route::get('/export', [ContactController::class, 'export'])
+                ->middleware('permission:contact.export')
+                ->name('export');
+
+            Route::get('/imports', [ContactImportController::class, 'index'])
+                ->middleware('permission:contact.view')
+                ->name('imports.index');
+
+            Route::post('/imports', [ContactImportController::class, 'store'])
+                ->middleware('permission:contact.import')
+                ->name('imports.store');
+
+            Route::get('/imports/template', [ContactImportController::class, 'template'])
+                ->middleware('permission:contact.view')
+                ->name('imports.template');
+
+            Route::get('/imports/{import}', [ContactImportController::class, 'show'])
+                ->middleware('permission:contact.view')
+                ->name('imports.show');
+
+            Route::post('/imports/{import}/run', [ContactImportController::class, 'run'])
+                ->middleware('permission:contact.import')
+                ->name('imports.run');
+
+            Route::get('/imports/{import}/rejections', [ContactImportController::class, 'rejections'])
+                ->middleware('permission:contact.view')
+                ->name('imports.rejections');
+
+            Route::delete('/imports/{import}', [ContactImportController::class, 'destroy'])
+                ->middleware('permission:contact.import')
+                ->name('imports.destroy');
+
+            Route::get('/{contact}', [ContactController::class, 'show'])
+                ->middleware('permission:contact.view')
+                ->name('show');
+        });
     });
 });
 
@@ -271,5 +405,11 @@ Route::prefix('internal/v1')->name('internal.')->group(function (): void {
 
         Route::post('/messages/status', [InternalMessagingController::class, 'status'])
             ->name('messages.status');
+
+        // Campaign dispatch. The scheduler has already claimed the recipient and
+        // recorded the attempt; this creates the message and pushes it through the
+        // same transmission path a single send uses.
+        Route::post('/campaigns/dispatch', [InternalCampaignController::class, 'dispatch'])
+            ->name('campaigns.dispatch');
     });
 });

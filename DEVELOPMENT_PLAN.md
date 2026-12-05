@@ -1,9 +1,9 @@
 # DEVELOPMENT_PLAN.md
 
 **Project:** Elena — Enterprise WhatsApp API & Automation Platform
-**Status:** Phase 5 complete (single sends, inbound pipeline, status pipeline, reconciler;
-real-device delivery blocked by environment). 359 automated tests green. See §8 for the
-verified report; Phases 6–14 remain.
+**Status:** Phase 6 complete (campaign lifecycle, audience materialisation, per-device
+scheduling, imports, progress feed; real-device dispatch blocked by environment). 466 automated
+tests green. See §8 for the verified report; Phases 7–14 remain.
 **Companions:** `ARCHITECTURE.md`, `DATABASE.md`, `docs/BAILEYS_API_REFERENCE.md`, `docs/BAILEYS_LIMITATIONS.md`
 
 ---
@@ -1174,6 +1174,136 @@ Remaining work:
   None from Phase 5 except the environment-blocked real-device verification above.
 
 Next phase: PHASE 6 — Campaign system (the core feature).
+```
+
+### PHASE 6 — Campaign system (scheduling core) — **complete** (real-device dispatch blocked by environment)
+
+```
+PHASE 6 — Campaign system
+Completed features:
+  The campaign lifecycle, audience materialisation, personalisation, the per-device
+  scheduling rails, and the observable surface a dashboard needs. The scheduling truth is
+  persisted: every recipient gets a concrete `device_id`, a `position` and an absolute
+  `next_eligible_at`, so "when does this send" is a row rather than a calculation — a
+  restart resumes the schedule instead of recomputing a different one.
+
+  Campaign CRUD, duplicate, archive, draft-only delete. Sixteen lifecycle/read routes plus a
+  recipient-log CSV export and an internal dispatch endpoint. Audience preview and
+  materialisation share one SQL view, so a preview of 1,000 and a run of 987 is not
+  representable. Imports (CSV/XLSX) with rejected-row review, a rejections CSV and a
+  template. Progress events with a database-assigned monotonic `seq` and a throttled
+  broadcast.
+
+Implemented files:
+  Migrations: 2026_12_05_040000_create_campaign_tables.php (9 tables + RLS on all 9),
+    2026_12_05_040100_enable_campaign_row_level_security.php,
+    2026_12_05_040200_create_contact_import_tables.php (contact_imports, contact_tags + RLS),
+    2026_12_05_040300_add_seq_to_campaign_events.php (bigserial + indexes)
+  Models: Campaign, CampaignDevice, CampaignRun, CampaignRecipient, CampaignRecipientAttempt,
+    DeviceQueueState, CampaignSchedule, CampaignEvent (seq), CampaignStatistic, ContactImport,
+    ContactTag
+  app/Support/Campaigns/: CampaignLifecycle, AudienceResolver, CampaignMaterializer,
+    MessageComposer, CampaignEstimator, CampaignDispatchService, CampaignProgress,
+    CampaignProgressReporter
+  app/Support/Contacts/: ContactImporter
+  app/Http/Controllers/Campaigns/CampaignController.php (index, store, show, update, destroy,
+    archive, duplicate, preview, start, pause, resume, cancel, recipients, exportRecipients,
+    statistics, events)
+  app/Http/Controllers/Contacts/: ContactController, ContactImportController
+  app/Http/Controllers/Internal/InternalCampaignController.php
+  app/Http/Requests/Campaigns/StoreCampaignRequest.php
+  routes/api.php: 17 campaign routes, 10 contact/import routes, internal dispatch
+  services/rust-gateway/crates/scheduler/src/: delay.rs, gates.rs, claim.rs, lease.rs, main.rs
+  tests: CampaignApiTest (24), LifecycleTest (11), MaterializationTest (8),
+    CampaignProgressTest (9), ContactImportTest (25)
+  composer: phpoffice/phpspreadsheet ^5.12 (XLSX reading; CSV is read as text, not by it)
+
+Database changes:
+  New tables: campaigns, campaign_devices, campaign_schedules, campaign_runs,
+    campaign_recipients, campaign_recipient_attempts, device_queue_state, campaign_events,
+    campaign_statistics, contact_imports, contact_tags
+  RLS: ENABLE + FORCE on all eleven, same predicate as Phases 3–5.
+  Constraints that carry correctness: UNIQUE (campaign_run_id, phone_e164);
+    UNIQUE (campaign_run_id, device_id, position); partial unique
+    device_queue_state (device_id) WHERE status IN ('RUNNING','PAUSED','PAUSED_DEVICE',
+    'PAUSED_ENGINE') — one live lane per device, enforced by the database rather than a check;
+    campaign_events.seq bigserial UNIQUE.
+  campaign_recipients.device_id is NOT NULL and a foreign key to whatsapp_devices, so a
+    recipient cannot belong to a lane that does not exist.
+
+API changes:
+  POST   /api/v1/campaigns                          create
+  GET    /api/v1/campaigns                          list
+  GET    /api/v1/campaigns/{id}                     detail (definition, devices, latest run)
+  PUT    /api/v1/campaigns/{id}                     update
+  DELETE /api/v1/campaigns/{id}                     delete (DRAFT only) / archive otherwise
+  POST   /api/v1/campaigns/{id}/archive             archive
+  POST   /api/v1/campaigns/{id}/duplicate           duplicate as a new DRAFT
+  POST   /api/v1/campaigns/{id}/preview             audience count + duration estimate
+  POST   /api/v1/campaigns/{id}/start               materialise and start
+  POST   /api/v1/campaigns/{id}/pause               pause (PAUSING, in-flight completes)
+  POST   /api/v1/campaigns/{id}/resume              resume (GREATEST(next_eligible_at, now))
+  POST   /api/v1/campaigns/{id}/cancel              cancel
+  GET    /api/v1/campaigns/{id}/recipients          recipient log, filterable + paginated
+  GET    /api/v1/campaigns/{id}/recipients/export   recipient log as CSV
+  GET    /api/v1/campaigns/{id}/statistics          recomputed statistics
+  GET    /api/v1/campaigns/{id}/events              event log, `?after=seq` to resume
+  GET    /api/v1/contacts                           contact list with consent state
+  GET    /api/v1/contacts/export                    contact list as CSV
+  GET    /api/v1/contacts/{id}                      contact detail (consents, tags)
+  GET    /api/v1/contacts/imports                   import history
+  POST   /api/v1/contacts/imports                   upload + column detection
+  POST   /api/v1/contacts/imports/{id}/run          run an import (mapping overridable)
+  GET    /api/v1/contacts/imports/{id}              import + rejected rows
+  GET    /api/v1/contacts/imports/{id}/rejections   rejections as CSV
+  GET    /api/v1/contacts/imports/template          import template CSV
+  DELETE /api/v1/contacts/imports/{id}              delete the report, keep the contacts
+  POST   /api/internal/v1/campaigns/dispatch        scheduler → platform, replay-safe
+
+Tests executed:
+  PHP  278 tests / 1340 assertions  (was 244 / 1210 before Phase 6's last block)
+  Node 106 tests
+  Rust 82 tests  (scheduler 30: delay 12, gates 13, lease 5 real-Redis CAS; gateway 27;
+    shared 27; events 8 — totals include the Phase 1–5 suites)
+Test results:
+  All green. Two real test defects were found and fixed rather than papered over:
+  (1) `LifecycleTest::test_resuming_after_a_long_pause_does_not_produce_a_burst` compared two
+  processes' clocks to the millisecond and failed only in the full suite; it now compares
+  against the stale instant it wrote. (2) `a_status_event_is_forwarded_to_the_core_not_written_locally`
+  used a fixed `event_id`, so a second run against the same database was correctly treated as a
+  redelivery and counted zero applied — it now generates one per run. Neither was a flake.
+  Pint clean; ESLint clean; `cargo clippy --workspace --all-targets -D warnings` clean;
+  adapter-imports guard 17 files; no-gradient guard 20 files.
+
+Known limitations:
+  - **No campaign has been dispatched to a real phone.** Same environment constraint as
+    Phases 2, 4 and 5: no authorised WhatsApp session exists here, so O1–O9 stay open. The
+    scheduler's timing, claiming and refund paths are tested against real Postgres and real
+    Redis, and the dispatch endpoint is tested with a faked gateway.
+  - **`delivered_supported` stays `false`.** The campaign ladder therefore ends at SENT for
+    the same reason a single send's does.
+  - **Realtime transport is Phase 7.** `CampaignProgress` broadcasts over the configured
+    connection, which is `log` today. The durable half — a `campaign_events` row with a
+    database-assigned `seq` — is written regardless, so a client can catch up by reading
+    `?after=`; what does not exist yet is a socket.
+  - **Group audiences are deliberately unsupported.** `AudienceResolver` accepts
+    `all_contacts`, `contacts`, `manual` and `tags`. A group recipient list in Baileys is an
+    unverified shape and O-items do not cover it.
+  - **XLSX cells lose a leading `+`, by the file format's nature.** A number cell cannot hold
+    one; the importer reads the cell's number format so a leading-zero column survives, and
+    documents that a phone column must be text for the `+` to round-trip. CSV is read as text
+    and has no such gap.
+  - **Imports are synchronous.** A 50,000-row file is parsed inside the request. The cap is
+    explicit (`MAX_ROWS = 50_000`) so the boundary is a refusal rather than a timeout halfway.
+  - **The recipient log CSV is built in memory** (`php://temp`, spilling to disk past 2 MB)
+    rather than streamed from a cursor. That is a deliberate trade: streaming from the query
+    would execute after the tenant context is torn down and return zero rows.
+
+Remaining work:
+  Nothing from Phase 6. Real-device campaign dispatch joins the same blocked list as the rest
+  of the delivery evidence.
+
+Next phase: PHASE 7 — Realtime and notifications.
 ```
 
 ---

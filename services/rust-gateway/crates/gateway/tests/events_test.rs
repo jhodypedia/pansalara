@@ -279,10 +279,15 @@ async fn a_status_event_is_forwarded_to_the_core_not_written_locally() {
     // an earlier run cannot make this batch look stale.
     let seq = chrono::Utc::now().timestamp_millis();
 
+    // The event id must be unique per run. `whatsapp_device_events` deduplicates on
+    // it, so a fixed id would make the *second* run of this test against the same
+    // database look like a redelivery and count zero applied.
+    let event_id = format!("evt_status_{}", Uuid::now_v7());
+
     let response = app
         .oneshot(signed_request(
             "/internal/v1/engine/events",
-            &status_batch(&fixture, seq, "evt_status_1", "SENT"),
+            &status_batch(&fixture, seq, &event_id, "SENT"),
         ))
         .await
         .unwrap();

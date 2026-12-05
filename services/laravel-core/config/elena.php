@@ -23,6 +23,7 @@ return [
         'message' => 'msg_',
         'campaign' => 'cmp_',
         'contact' => 'con_',
+        'contact_import' => 'imp_',
         'api_key' => 'key_',
         'webhook' => 'whk_',
     ],

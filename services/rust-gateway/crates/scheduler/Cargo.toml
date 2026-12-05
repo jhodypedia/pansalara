@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[lib]
+name = "elena_scheduler"
+path = "src/lib.rs"
+
 [[bin]]
 name = "elena-scheduler"
 path = "src/main.rs"
@@ -14,9 +18,15 @@ elena-shared = { path = "../shared" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sqlx = { workspace = true }
+sqlx = { workspace = true, features = ["macros"] }
 redis = { workspace = true }
 tracing = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
+chrono-tz = { version = "0.10", features = ["serde"] }
 uuid = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rand = "0.8"
