@@ -1,8 +1,8 @@
 # DEVELOPMENT_PLAN.md
 
 **Project:** Elena — Enterprise WhatsApp API & Automation Platform
-**Status:** Phase 3 complete (core backend: auth, tenancy, RBAC, audit). 250 automated tests
-green. See §8 for the verified report; Phases 4–14 remain.
+**Status:** Phase 4 complete (device management; real-device pairing blocked by environment).
+288 automated tests green. See §8 for the verified report; Phases 5–14 remain.
 **Companions:** `ARCHITECTURE.md`, `DATABASE.md`, `docs/BAILEYS_API_REFERENCE.md`, `docs/BAILEYS_LIMITATIONS.md`
 
 ---
@@ -893,9 +893,132 @@ Remaining work:
 Next phase: PHASE 4 — Device management.
 ```
 
-### Phase 4 … 14
+### PHASE 4 — Device management — **complete** (one exit criterion blocked by environment)
 
-*(to be filled at the end of each phase with the report format below)*
+```
+PHASE 4 — Device management
+Completed features:
+  Device CRUD with plan-based limits, pairing-code connection through Laravel → engine,
+  disconnect/reconnect, confirmed session reset, connection history, event feed, and the
+  observation-ledger passthrough. Four tenant-owned tables, all under row-level security.
+
+  The rule this phase exists to enforce: **the platform never claims a connection state it
+  does not know.** A `202` from `connect` means "the engine accepted the instruction", so the
+  device moves to `INITIALIZING` — never `CONNECTED`. `CONNECTED` is written only from the
+  engine's own report of the documented `connection.update` `open` signal, whether that arrives
+  as an event or as a status read. A test asserts that an unreachable engine leaves the device
+  exactly where it was, because an unreachable engine is not evidence of anything.
+
+  Session handling keeps three things separate that are easy to conflate:
+    disconnect   closes the socket, keeps credentials  -> DISCONNECTED, still AUTHENTICATED
+    reset        purges credentials, forces re-pairing -> LOGGED_OUT, auth_state NONE
+    delete       removes the record (refused while connected)
+
+  Reset is destructive and is guarded twice: a `device.reset_session` permission and a typed
+  `RESET SESSION` confirmation phrase (a boolean `confirm: true` is too easy to send by
+  accident). It is audited with the previous auth state, so "who unlinked this number" is
+  answerable afterwards.
+
+Implemented files:
+  app/Models/{WhatsAppDevice,WhatsAppConnection,WhatsAppDeviceEvent,WhatsAppSession}.php
+  app/Support/Devices/DeviceService.php        create/connect/disconnect/reset/refresh, all
+                                               status transitions and the audit trail
+  app/Support/Engine/EngineClient.php          signed Laravel → engine transport, error mapping
+  app/Http/Controllers/Devices/DeviceController.php
+  app/Http/Requests/Devices/{Store,Connect,ResetDeviceSession}Request.php
+  database/migrations/2026_12_05_020000_create_whatsapp_devices_tables.php
+  database/migrations/2026_12_05_020100_enable_device_row_level_security.php
+  database/factories/WhatsAppDeviceFactory.php
+  tests/Support/FakeEngineClient.php           scriptable engine fake (no module mocking)
+  tests/Feature/Devices/{DeviceLifecycleTest,DeviceCredentialScrubbingTest}.php
+
+Database changes:
+  whatsapp_devices      status/auth_state CHECK constraints in the database, not only in PHP;
+                        partial unique index on (tenant_id, name) WHERE deleted_at IS NULL so a
+                        deleted device frees its name; indexes on tenant+status and engine key.
+  whatsapp_sessions     the DATABASE.md shape, **empty by design** — see limitations.
+  whatsapp_connections  append-only lifecycle log; raw engine status codes kept as numbers so an
+                        operator can correlate with the package's own documentation.
+  whatsapp_device_events the feed a re-syncing client reads. No foreign key on tenant_id (events
+                        must outlive an in-flight tenant deletion to explain a failure) but
+                        fully RLS-protected regardless.
+
+API changes:
+  GET    /api/v1/devices                          list, filter by status, search name/phone
+  POST   /api/v1/devices                          create (plan limit enforced here)
+  GET    /api/v1/devices/{public_id}              detail; `?refresh=1` asks the engine
+  PATCH  /api/v1/devices/{public_id}              rename / quota / delay
+  DELETE /api/v1/devices/{public_id}              refused while connected
+  POST   /api/v1/devices/{public_id}/connect      pairing code (QR refused until O1)
+  POST   /api/v1/devices/{public_id}/disconnect
+  POST   /api/v1/devices/{public_id}/reset-session requires {"confirm": "RESET SESSION"}
+  GET    /api/v1/devices/{public_id}/connections
+  GET    /api/v1/devices/{public_id}/events
+  GET    /api/v1/devices/{public_id}/observations
+  Devices bind on `public_id`, never the internal uuid, and resolve inside the tenant scope —
+  a device id from another workspace is 404, not 403, so the endpoint cannot be used to confirm
+  that an id exists.
+
+Tests executed:
+  PHP (PHPUnit)  155 tests, 888 assertions (was 120). New: DeviceLifecycle (35 assertions over
+                 30 tests) and DeviceCredentialScrubbing (4).
+  Node (Vitest)  97 tests (was 94). New: restart-survival suite.
+  Rust (cargo)   36 tests, unchanged and green.
+  Guards         adapter-imports, no-gradient, OpenAPI drift, Pint, ESLint, Next builds — all green.
+  Live verification (real server on 127.0.0.1:7321, dev database, real HTTP)
+    login -> create 201 (status CREATED) -> show 200 (queue_size null) -> rename 200 ->
+    reset without the phrase 422 -> connect with the engine genuinely down 503
+    DEPENDENCY_UNAVAILABLE and the device still CREATED -> delete 200.
+    Cross-tenant: tenant B received 404 on GET, connect and DELETE for tenant A's device, B's
+    list was empty, and A's device was untouched afterwards.
+
+Test results:
+  All green. 288 automated tests (155 PHP + 97 Node + 36 Rust), 0 failures.
+  Four real defects found and fixed during the phase:
+    1. **Route-model binding ran before tenant resolution**, so every device route threw
+       `No tenant is active` and returned 500. Bindings are substituted before route middleware
+       runs, which is the opposite of what the isolation design assumes. Devices now resolve
+       explicitly inside the controller, after the tenant is active.
+    2. **A restarted engine reported `auth_state: NONE` for a device whose sealed session was
+       intact on disk.** `getConnectionStatus` only consulted the in-memory map, so after any
+       restart the API would have told every customer to re-pair a perfectly good number. It
+       now checks the sealed archive before answering, and still reports `CREATED` — restored
+       credentials with no open socket is not a connection.
+    3. **`device_id` was not fillable on the event and connection models**, so `create()` silently
+       dropped it and the insert failed on the NOT NULL constraint. Caught by a test that wrote an
+       event through the model rather than through the service.
+    4. **No event was written on a status transition**, only connection-log rows. The event feed —
+       the durable half of the realtime requirement, and what a client re-syncs from — would have
+       been empty for any device that never showed a QR.
+    Two smaller ones: `Blueprint::check()` does not exist in Laravel 13 (constraints are added as
+    raw statements so their names are ours), and my own test asserted the wrong post-condition on
+    a refused delete (it checked the row was deleted rather than that it survived).
+
+Known limitations:
+  - **"Pair a real device" is not met and cannot be met here.** It needs a phone with WhatsApp and
+    an authorized session; this environment has neither. Everything up to and including the
+    pairing-code request is exercised against a scriptable engine fake and against a genuinely
+    down engine; the moment a real code is entered on a real phone is the one step untested. This
+    is the same environment constraint that keeps O1–O9 open, and it is recorded rather than
+    worked around with a fake.
+  - **QR pairing stays disabled** (O1 open). `method: "qr"` is a 422, not a hidden option.
+  - **`whatsapp_sessions` is empty by design.** The documented auth store is a single SQLite file
+    and the engine seals that file whole. Writing per-key rows would mean re-implementing the
+    package's storage contract from its internals, which the project forbids. The table exists for
+    a future per-key backend and no code writes to it; the real session state is reported from the
+    engine's sealed archive. This is the honest shape, not an oversight.
+  - **Realtime transport is Phase 7.** Phase 4 writes the durable event feed (`status.changed`
+    rows) that Phase 7 will push over the socket and that a re-syncing client reads after a gap.
+    `queue_size`, `current_campaign` and `daily_usage` are `null`, not `0` — those arrive in
+    Phases 5–6, and a zero would read as "nothing happening" rather than "not built".
+  - Device deletion is soft. A device's audit rows and connection history outlive the row, which
+    is the point of an audit trail.
+
+Remaining work:
+  None from Phase 4 except the blocked real-device pairing above.
+
+Next phase: PHASE 5 — Messaging engine (single sends).
+```
 
 ---
 

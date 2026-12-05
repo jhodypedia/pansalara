@@ -3,6 +3,7 @@
 use App\Http\Controllers\Auth\AccountController;
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\PasswordResetController;
+use App\Http\Controllers\Devices\DeviceController;
 use App\Http\Controllers\HealthController;
 use App\Http\Controllers\NavigationController;
 use App\Http\Controllers\Platform\PlatformController;
@@ -141,5 +142,61 @@ Route::prefix('v1')->group(function (): void {
         // sidebar from. It reports what the caller may do, so a hidden menu item
         // and a blocked request can never disagree.
         Route::get('/navigation', [NavigationController::class, 'show'])->name('api.v1.navigation');
+
+        /*
+        | Devices.
+        |
+        | Every route is tenant-scoped and additionally gated by a permission, so
+        | a role that may view devices cannot also connect or reset one. The device
+        | is resolved through the tenant scope: an id from another workspace
+        | resolves to 404, never to someone else's phone.
+        */
+        Route::prefix('devices')->name('api.v1.devices.')->group(function (): void {
+            Route::get('/', [DeviceController::class, 'index'])
+                ->middleware('permission:device.view')
+                ->name('index');
+
+            Route::post('/', [DeviceController::class, 'store'])
+                ->middleware('permission:device.create')
+                ->name('store');
+
+            Route::get('/{device}', [DeviceController::class, 'show'])
+                ->middleware('permission:device.view')
+                ->name('show');
+
+            Route::patch('/{device}', [DeviceController::class, 'update'])
+                ->middleware('permission:device.update')
+                ->name('update');
+
+            Route::delete('/{device}', [DeviceController::class, 'destroy'])
+                ->middleware('permission:device.delete')
+                ->name('destroy');
+
+            Route::post('/{device}/connect', [DeviceController::class, 'connect'])
+                ->middleware('permission:device.connect')
+                ->name('connect');
+
+            Route::post('/{device}/disconnect', [DeviceController::class, 'disconnect'])
+                ->middleware('permission:device.disconnect')
+                ->name('disconnect');
+
+            // The destructive one: it discards credentials and forces a re-pair.
+            // Guarded by the permission *and* a typed confirmation phrase.
+            Route::post('/{device}/reset-session', [DeviceController::class, 'resetSession'])
+                ->middleware('permission:device.reset_session')
+                ->name('reset-session');
+
+            Route::get('/{device}/connections', [DeviceController::class, 'connections'])
+                ->middleware('permission:device.logs.view')
+                ->name('connections');
+
+            Route::get('/{device}/events', [DeviceController::class, 'events'])
+                ->middleware('permission:device.logs.view')
+                ->name('events');
+
+            Route::get('/{device}/observations', [DeviceController::class, 'observations'])
+                ->middleware('permission:device.logs.view')
+                ->name('observations');
+        });
     });
 });

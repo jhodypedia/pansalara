@@ -938,3 +938,85 @@ describe('shutdown', () => {
     ).rejects.toThrow();
   });
 });
+
+/* -------------------------------------------------------------------------- */
+/* Restart survival                                                           */
+/* -------------------------------------------------------------------------- */
+
+describe('restart survival', () => {
+  it('restores a sealed session in a fresh adapter instance', async () => {
+    // A real engine restart is a new process: the in-memory device map is gone
+    // and the only thing that carries over is what `shutdown()` sealed to disk.
+    // A test that reused the same adapter would prove nothing, because the
+    // record was still in memory the whole time.
+    await connectAndOpen('dev_restart');
+
+    // The documented store writes its database on open; the fake creates no
+    // files, so stand in for it. This is the plaintext the real package would
+    // have written and that shutdown must seal.
+    await writeFile(sessionPaths(dataDir, 'dev_restart').plaintext, 'credential payload');
+
+    await adapter.shutdown();
+
+    // Nothing in plaintext survives the shutdown.
+    const afterShutdown = await readdir(sessionPaths(dataDir, 'dev_restart').directory);
+    expect(afterShutdown).toContain('session.db.enc');
+    expect(afterShutdown).not.toContain('session.db');
+
+    // A new instance, as a rebooted process would build.
+    const restarted = await makeAdapter();
+
+    const status = await restarted.adapter.getConnectionStatus('dev_restart');
+
+    // Credentials were restored from the sealed archive, so the device knows it
+    // is accounts-authenticated — but it is **not** CONNECTED. A restored session
+    // on a fresh process has an unopened socket; reporting CONNECTED here would
+    // be claiming a network state nobody has established yet.
+    expect(status.authState).toBe('AUTHENTICATED');
+    expect(status.status).toBe('CREATED');
+
+    // And the adapter itself agrees it holds a stored session.
+    expect(await restarted.adapter.hasStoredSession('dev_restart')).toBe(true);
+
+    await restarted.adapter.shutdown();
+  });
+
+  it('reports no stored session for a device that never had one', async () => {
+    const restarted = await makeAdapter();
+
+    expect(await restarted.adapter.hasStoredSession('dev_never')).toBe(false);
+    const status = await restarted.adapter.getConnectionStatus('dev_never');
+    expect(status.authState).toBe('NONE');
+    expect(status.status).toBe('CREATED');
+
+    await restarted.adapter.shutdown();
+  });
+
+  it('cannot restore a session sealed under a different key', async () => {
+    await connectAndOpen('dev_key');
+    await writeFile(sessionPaths(dataDir, 'dev_key').plaintext, 'credential payload');
+    await adapter.shutdown();
+
+    // A process configured with another SESSION_KEY must fail loudly rather than
+    // silently start a blank session — the latter would look like a working
+    // device that has mysteriously lost its login.
+    const wrongKey = new ElainaBaileysAdapter({
+      driver: new FakeDriver(),
+      leaseStore: new MemoryLeaseStore(),
+    });
+
+    await wrongKey.initialize(
+      config({
+        liveConnections: true,
+        maxDevices: 5,
+        sessionKey: 'f'.repeat(64),
+      }),
+    );
+
+    await expect(
+      wrongKey.connect('dev_key', { method: 'pairing_code' }),
+    ).rejects.toThrow(/authentication/i);
+
+    await wrongKey.shutdown().catch(() => undefined);
+  });
+});

@@ -762,16 +762,28 @@ export class ElainaBaileysAdapter implements WhatsAppEngineAdapter {
   async getConnectionStatus(deviceId: string): Promise<ConnectionStatus> {
     const record = this.devices.get(deviceId);
     if (!record) {
-      // An unknown device is not an error: it simply holds no session.
+      // No in-memory record. That is the state after a restart: the socket is
+      // gone, but a sealed session may still exist on disk. Reporting `NONE`
+      // without looking would tell the API to ask the customer to re-pair a
+      // number that is still perfectly authenticated — so the archive is
+      // consulted before answering.
+      //
+      // The device is still `CREATED`, never `CONNECTED`: a sealed session on a
+      // process that has not opened a socket is authenticated credentials with no
+      // connection, and claiming otherwise would invent a network state.
+      const config = this.requireConfig();
+      const restored = await hasStoredSession(sessionPaths(config.dataDir, deviceId));
+
       return {
         deviceId,
         status: 'CREATED',
-        authState: 'NONE',
+        authState: restored ? 'AUTHENTICATED' : 'NONE',
         connectedAt: null,
         lastStatusCode: null,
         lastReason: null,
       };
     }
+
     return {
       deviceId,
       status: record.status,
