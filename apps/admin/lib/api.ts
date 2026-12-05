@@ -109,8 +109,10 @@ export async function apiFetch<T>(path: string, options: RequestOptions = {}): P
       ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
     });
-  } catch (cause) {
+  } catch {
     // A network failure is not an API error: it has no status and no envelope.
+    // The underlying cause is intentionally not surfaced to the UI — it is a
+    // transport detail (DNS, TLS, offline) that would only confuse an operator.
     throw new ApiError(
       0,
       "NETWORK_ERROR",

@@ -39,8 +39,10 @@ export function SystemStatus() {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
   const [refreshedAt, setRefreshedAt] = useState<string | null>(null);
 
+  // No synchronous setState here: the first statement awaits, so updates land
+  // after the fetch settles. That avoids cascading renders in the effect, and
+  // the initial state already renders as loading.
   const load = useCallback(async () => {
-    setState({ kind: "loading" });
     try {
       const [ready, version] = await Promise.all([
         apiFetch<ReadyPayload>("/ready"),
@@ -59,7 +61,38 @@ export function SystemStatus() {
     }
   }, []);
 
+  // Mount fetch: state is set only from promise callbacks, never synchronously
+  // in the effect body, and a late response after unmount is discarded.
   useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [ready, version] = await Promise.all([
+          apiFetch<ReadyPayload>("/ready"),
+          apiFetch<VersionPayload>("/version"),
+        ]);
+        if (cancelled) return;
+        setState({ kind: "ready", data: ready.data, version: version.data });
+        setRefreshedAt(new Date().toLocaleTimeString());
+      } catch (error) {
+        if (cancelled) return;
+        setState({
+          kind: "error",
+          error:
+            error instanceof ApiError
+              ? error
+              : new ApiError(0, "INTERNAL_ERROR", "Unexpected client error.", { code: "INTERNAL_ERROR" }, null),
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Retry is a user event: returning to loading here cannot cascade.
+  const refresh = useCallback(() => {
+    setState({ kind: "loading" });
     void load();
   }, [load]);
 
@@ -83,7 +116,7 @@ export function SystemStatus() {
         actions={
           <button
             type="button"
-            onClick={() => void load()}
+            onClick={refresh}
             className="rounded-[var(--elena-radius-md)] border border-[var(--elena-border)] px-3 py-1.5 text-xs font-medium text-[var(--elena-text)] hover:bg-[var(--elena-surface-muted)]"
           >
             Retry
@@ -112,7 +145,7 @@ export function SystemStatus() {
         actions={
           <button
             type="button"
-            onClick={() => void load()}
+            onClick={refresh}
             className="rounded-[var(--elena-radius-md)] border border-[var(--elena-border)] px-3 py-1.5 text-xs font-medium text-[var(--elena-text)] hover:bg-[var(--elena-surface-muted)]"
           >
             Refresh

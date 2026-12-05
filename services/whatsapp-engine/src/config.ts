@@ -7,6 +7,8 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { z } from 'zod';
 
 const envSchema = z.object({
@@ -19,13 +21,22 @@ const envSchema = z.object({
   ENGINE_DATA_DIR: z.string().default('/var/lib/elena/engine'),
   /**
    * Hex-encoded key material for at-rest session encryption. Never logged.
-   * Required in production; a development placeholder is generated elsewhere.
+   * Required in production; in development a stable key is persisted in the
+   * data directory instead (see `resolveSessionKey`).
    */
   ENGINE_SESSION_KEY: z.string().default(''),
   ENGINE_MAX_DEVICES: z.coerce.number().int().positive().default(50),
   /** Internal HMAC auth between Rust and the engine. */
   ENGINE_INTERNAL_KEY_ID: z.string().default('dev'),
   ENGINE_INTERNAL_KEY_SECRET: z.string().default('dev-secret'),
+  /**
+   * Redis for the per-device ownership lease. Empty means single-process mode,
+   * which is only correct when exactly one engine replica runs.
+   */
+  ENGINE_REDIS_URL: z.string().default(''),
+  /** Device lease lifetime and renewal cadence, in milliseconds. */
+  ENGINE_LEASE_TTL_MS: z.coerce.number().int().positive().default(30_000),
+  ENGINE_LEASE_RENEW_MS: z.coerce.number().int().positive().default(10_000),
   /**
    * When false the engine refuses to open real WhatsApp sockets. Always false
    * in CI and in the test suite; the adapter surfaces this in its capabilities.
@@ -49,6 +60,9 @@ export interface ResolvedConfig {
   internalKeyId: string;
   internalKeySecret: string;
   liveConnections: boolean;
+  redisUrl: string;
+  leaseTtlMs: number;
+  leaseRenewMs: number;
 }
 
 export class ConfigError extends Error {
@@ -82,12 +96,20 @@ export function resolveConfig(env: NodeJS.ProcessEnv = process.env): ResolvedCon
   }
 
   // Outside production a missing key is tolerated, but downstream code still
-  // needs material: generate a per-process development key. It is intentionally
-  // ephemeral — restarts re-key, and production refuses to start without a real one.
+  // needs material. It must be *stable*: a per-process random key would make
+  // every sealed session unopenable after a restart. In development the key is
+  // read from (or created in) the data directory, which is already the
+  // engine's private volume. Production refuses to start without a real one.
   const sessionKey =
     value.ENGINE_SESSION_KEY.length > 0
       ? value.ENGINE_SESSION_KEY
-      : randomBytes(32).toString('hex');
+      : resolveDevelopmentSessionKey(value.ENGINE_DATA_DIR);
+
+  if (value.ENGINE_LEASE_RENEW_MS >= value.ENGINE_LEASE_TTL_MS) {
+    throw new ConfigError(
+      'ENGINE_LEASE_RENEW_MS must be comfortably below ENGINE_LEASE_TTL_MS, otherwise a lease can expire between renewals.',
+    );
+  }
 
   return {
     nodeEnv: value.NODE_ENV,
@@ -100,5 +122,35 @@ export function resolveConfig(env: NodeJS.ProcessEnv = process.env): ResolvedCon
     internalKeyId: value.ENGINE_INTERNAL_KEY_ID,
     internalKeySecret: value.ENGINE_INTERNAL_KEY_SECRET,
     liveConnections: value.ENGINE_LIVE_CONNECTIONS,
+    redisUrl: value.ENGINE_REDIS_URL,
+    leaseTtlMs: value.ENGINE_LEASE_TTL_MS,
+    leaseRenewMs: value.ENGINE_LEASE_RENEW_MS,
   };
+}
+
+/**
+ * Reads (or creates) the development session key in the data directory.
+ *
+ * Persisting it is the point: a random per-process key would silently make
+ * every sealed session unrecoverable after a restart, which looks like a
+ * logged-out device rather than a configuration mistake.
+ */
+function resolveDevelopmentSessionKey(dataDir: string): string {
+  const keyPath = join(dataDir, '.session-key');
+  try {
+    const existing = readFileSync(keyPath, 'utf8').trim();
+    if (existing.length >= 32) return existing;
+  } catch {
+    // Absent or unreadable: create it below.
+  }
+
+  const generated = randomBytes(32).toString('hex');
+  try {
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    writeFileSync(keyPath, generated, { mode: 0o600 });
+  } catch {
+    // A read-only data dir will fail the readiness probe anyway; keep the key
+    // in memory for this process rather than refusing to boot.
+  }
+  return generated;
 }

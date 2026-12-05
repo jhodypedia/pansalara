@@ -1,8 +1,8 @@
 # DEVELOPMENT_PLAN.md
 
 **Project:** Elena — Enterprise WhatsApp API & Automation Platform
-**Status:** Phase 1 complete (foundation). 99 automated tests green. See §8 for the
-verified report; Phases 2–14 remain.
+**Status:** Phase 2 complete (WhatsApp adapter). 161 automated tests green. See §8 for the
+verified report; Phases 3–14 remain.
 **Companions:** `ARCHITECTURE.md`, `DATABASE.md`, `docs/BAILEYS_API_REFERENCE.md`, `docs/BAILEYS_LIMITATIONS.md`
 
 ---
@@ -588,9 +588,162 @@ Remaining work:
 Next phase: PHASE 2 — WhatsApp documentation, adapter, and the observation ledger.
 ```
 
-### Phase 2 … 14
+### PHASE 2 — WhatsApp documentation, adapter, and observation ledger — **complete**
 
-*(empty — to be filled at the end of each phase with the report format below)*
+```
+PHASE 2 — WhatsApp documentation and adapter
+Completed features:
+  The adapter is real. `@rexxhayanasi/elaina-baileys@1.4.7` is a pinned dependency and the
+  adapter opens a documented session, requests a pairing code, sends text/media/location,
+  checks numbers, reads account health, normalizes inbound messages, reconnects with backoff,
+  and seals sessions at rest. Everything is implemented against the published README and
+  EXPERIMENTAL.md; nothing was inferred from package source.
+
+  The adapter surface is decomposed so policy is testable without a socket:
+    connection/lease.ts        per-device Redis lease (engine:device:{id}), CAS renew/release
+    connection/supervisor.ts   exponential backoff + full jitter, circuit breaker, legal edges
+    events/normalizer.ts       documented events -> ENGINE_EVENT_TYPES, normalizeMessageContent
+    session/vault.ts           AES-256-GCM at-rest sealing of the auth DB *and* its SQLite
+                               WAL/SHM sidecars, per-device HKDF key
+    session/journal.ts         bounded getMessage journal (replaces makeInMemoryStore)
+    adapters/elaina-baileys.adapter.ts  the only importer; PackageDriver is the only code that
+                               calls the package
+
+  Refusals, each naming its evidence and, importantly, its *reason class*:
+    QR login        -> unsupported_capability: qr_login (L1.1 / ledger O1). No QR rendered.
+    sticker/contact/reaction/view_once_text -> unsupportedSendTypes: S2 documents no send
+                       shape for these, so sending would be a guess (L3.2).
+    poll/album/audio/interactive -> deferredSendTypes: S2 *does* document send shapes for
+                       these; they are withheld for documented recipient-side reasons (L3.3)
+                       — poll settings are gated per receiving account, album-level caption is
+                       a wire fingerprint, voice notes must be opus/Ogg with nothing
+                       transcoding, and the `song` variant rides on `externalAdReply` which can
+                       discard the whole audio message on some receivers.
+    DELIVERED/READ  -> never emitted; the ladder stops at SENT (L4.1/L4.2/L4.3, O3/O4).
+  A send that is outstanding when the socket closes is recorded UNKNOWN/AMBIGUOUS and is
+  never retried.
+
+Implemented files:
+  services/whatsapp-engine/src/types/wa-driver.ts        (documented package surface, no import)
+  services/whatsapp-engine/src/types/errors.ts           (typed engine errors -> HTTP mapping)
+  services/whatsapp-engine/src/connection/lease.ts       (Memory + Redis lease stores)
+  services/whatsapp-engine/src/connection/supervisor.ts  (backoff, circuit breaker, transitions)
+  services/whatsapp-engine/src/events/normalizer.ts      (event vocabulary + text extraction)
+  services/whatsapp-engine/src/session/vault.ts          (seal/unseal/purge)
+  services/whatsapp-engine/src/session/journal.ts        (bounded message journal)
+  services/whatsapp-engine/src/adapters/elaina-baileys.adapter.ts (rewritten: full adapter)
+  services/whatsapp-engine/src/index.ts                  (composition root, graceful shutdown)
+  services/whatsapp-engine/src/server.ts                 (new error mapping + /observations)
+  services/whatsapp-engine/src/config.ts                 (Redis lease + stable dev session key)
+  services/whatsapp-engine/src/logger.ts                 (DefaultDeviceLogger sink)
+  services/whatsapp-engine/tests/support/fake-driver.ts  (WaDriver fake — not a module mock)
+  services/whatsapp-engine/tests/adapter.test.ts         (59 adapter contract tests)
+  services/whatsapp-engine/package.json                  (elaina-baileys, sharp, better-sqlite3,
+                                                          redis — all pinned exact)
+  packages/shared-types/src/index.ts                     (INITIALIZING -> DISCONNECTED edge)
+  docs/BAILEYS_API_REFERENCE.md                          (§11 status + instrumentation, §12 real)
+  docs/BAILEYS_LIMITATIONS.md                            (new L1.6: plaintext while connected)
+  .env.example, docker-compose.yml, docker-compose.dev.yml (lease + max-device config)
+
+Database changes:
+  None. Device sessions live on the engine's own volume, encrypted at rest; the domain tables
+  are Phases 3–6. The engine deliberately does not persist auth state in Postgres, because the
+  documented store is file-backed and the README documents no Postgres-backed key store
+  contract for it beyond the named helper (see L1.6).
+
+API changes:
+  GET  /engine/v1/devices/:deviceId/observations   new: ledger diagnostics (counts + stored flag)
+  Existing routes keep their shapes; the error envelope gained typed codes:
+    device_not_connected (409), device_leased (409), pairing_pending (409, seconds_left),
+    rate_limited (429), forbidden (403), quota_exceeded (429), send_rejected (502),
+    dependency_unavailable (503), unsupported_capability (422), validation_error (400)
+  Capability document now reports pairingCodeLogin, numberVerification, accountHealthSignals
+  and the five documented send types; qrLogin/deliveryReceipts/readReceipts stay false.
+
+Tests executed:
+  Node (Vitest)     5 files, 94 tests (was 32). New: 62 adapter + config tests covering the
+                    capability document, live-connection gate, QR refusal, connection lifecycle,
+                    lease contention, every send shape, UNKNOWN-on-close, pairing error mapping,
+                    content normalization, receipt counting, number verification, account
+                    health, destroy, the session vault, and shutdown.
+  PHP (PHPUnit)     31 tests, unchanged and green.
+  Rust (cargo)      36 tests, unchanged and green.
+  Guards            adapter-imports (16 files: exactly one importer), no-gradient (20 files),
+                    OpenAPI drift, Pint, ESLint, rustfmt, clippy -D warnings.
+  Live verification (each command was run; results are what they returned)
+    PackageDriver against the installed package: version 1.4.7, loggedOut 401,
+    hasOptionalMedia('sharp') true, normalizeMessageContent unwrapped
+    {ephemeralMessage:{message:{extendedTextMessage:{text}}}} to {extendedTextMessage:{text}},
+    getContentType returned extendedTextMessage.
+    Real `useSqliteAuthState` round trip: open -> saveCreds -> close -> seal -> unseal ->
+    reopen. The restored database reopened cleanly (creds.registered read back). This is what
+    exposed the WAL/SHM defect below.
+    Engine started for real on 127.0.0.1:7199 with ENGINE_REDIS_URL set, signed every route:
+      /healthz 200, /version 200 (truthful capability document), /readyz 200
+      send to an unpaired device        409 device_not_connected
+      connect with live disabled        503 dependency_unavailable
+      connect method=qr                 422 unsupported_capability, limitation_ref names O1
+      observations / status             200 with honest empty values
+      unsigned request                  401; wrong signature 401 (signature did not match)
+    Redis lease exercised with two independent clients: A acquires, B is refused, B cannot
+    renew or release A's lease, A renews, A releases, B then acquires, and an expired lease
+    frees the device (a crashed worker must not lock it out forever).
+    SIGTERM against the real process: logged "shutting down" then "shutdown complete", exit 0.
+
+Test results:
+  All green. 161 automated tests (94 Node + 31 PHP + 36 Rust), 0 failures, 0 flakes.
+  Six real defects were found and fixed during the phase, each by a test or a probe:
+    1. The SQLite store writes `session.db-wal` and `session.db-shm` beside the database
+       (observed directly). Sealing only `session.db` left the most recent credential writes
+       in plaintext. The vault now archives every artefact in one authenticated container and
+       restores them together; tests assert no plaintext survives and a flipped byte is
+       rejected rather than partially restored.
+    2. The close path jumped CONNECTED -> RECONNECTING, an edge the shared state machine does
+       not have. The device now passes through DISCONNECTED first, so the API sees the real
+       intermediate state.
+    3. INITIALIZING -> DISCONNECTED (operator cancels a connect before `open`) was missing from
+       the shared transition table. Added to packages/shared-types.
+    4. In-flight sends were never registered, so a socket closing mid-send produced no UNKNOWN
+       record and the caller could believe the send succeeded. Sends now register before the
+       await and are resolved or cleared deterministically.
+    5. The development session key was generated per process, which would have made every
+       sealed session unopenable after a restart — indistinguishable from a logged-out device.
+       It is now persisted in the engine data directory (0700) and read back on boot.
+    6. The capability document listed `audio`, `poll` and `album` as "no documented send shape".
+       They are documented in S2. The document now separates `unsupportedSendTypes` (no shape —
+       sending is a guess) from `deferredSendTypes` (shape documented, withheld by policy), so a
+       reader is not told the package cannot do something it can.
+
+Known limitations:
+  - `sendInteractive` (the plan's task 2) is **not** implemented, and this is deliberate. The
+    documented builders (`new MB.Button(sock).…send(jid)`) return a value S2 does not specify for
+    every builder, and `AIRich` is marked mostly DERIVED with the README stating rich cards depend
+    on app version, protocol, account rollout and message-type compatibility. A send path whose
+    success signal is undocumented would have to report `SENT` on an unknown return, which is
+    exactly the fabrication the policy forbids. It is listed under `deferredSendTypes` so the gap
+    is visible rather than hidden.
+  - No observation-ledger entry is closed. O1–O9 all require a controlled session against a
+    real WhatsApp account, which this environment does not have. They are recorded as BLOCKED
+    with the exact evidence needed to close each, and the instrumentation that will collect it
+    is already live (GET .../observations, plus structured logs of unshaped events).
+    Consequences, unchanged from Phase 1: no QR login, no DELIVERED/READ status.
+  - A connected device necessarily has a plaintext SQLite file while it runs; the documented
+    store owns the file handle and offers no encryption hook (L1.6). Idle sessions are sealed.
+  - L2.5 (concurrent sockets) is mitigated structurally by the lease, not proven safe by the
+    package's documentation.
+  - The lease is in-process only unless ENGINE_REDIS_URL is set; the engine logs a warning and
+    production compose sets it.
+
+Remaining work:
+  None from Phase 2. The QR/receipt capabilities remain blocked on O1/O3/O4 by design, not by
+  unfinished work.
+
+Next phase: PHASE 3 — Database schema and domain models.
+```
+
+### Phase 3 … 14
+
+*(to be filled at the end of each phase with the report format below)*
 
 ---
 

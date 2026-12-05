@@ -192,6 +192,7 @@ services:
       ENGINE_INTERNAL_KEY_ID: ${ENGINE_INTERNAL_KEY_ID:-dev}
       ENGINE_INTERNAL_KEY_SECRET: ${ENGINE_INTERNAL_KEY_SECRET:-dev-secret}
       ENGINE_LIVE_CONNECTIONS: "false"
+      ENGINE_REDIS_URL: redis://redis:6379
       DATABASE_URL: postgres://${POSTGRES_USER:-elena}:${POSTGRES_PASSWORD:-elena_dev_password}@postgres:5432/${POSTGRES_DB:-elena}
       REDIS_URL: redis://redis:6379
     volumes:

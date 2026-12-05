@@ -8,6 +8,7 @@ import { createLogger } from '../src/logger.js';
 import { createAdapter } from '../src/adapters/elaina-baileys.adapter.js';
 import { buildServer } from '../src/server.js';
 import { UnsupportedCapabilityError } from '../src/types/adapter.js';
+import { FakeDriver } from './support/fake-driver.js';
 import { signInternalRequest, INTERNAL_HEADERS } from '../src/auth/internal.js';
 
 const SECRET = 'test-secret';
@@ -58,7 +59,11 @@ beforeEach(async () => {
   });
 
   const logger = createLogger(config);
-  const adapter = createAdapter();
+  // The HTTP tests exercise the *transport*: signature verification, validation,
+  // and error mapping. The adapter is initialized with a fake driver so no real
+  // socket is possible, and the behaviour under test is the route's, not the
+  // package's.
+  const adapter = createAdapter({ driver: new FakeDriver({ media: true }) });
   await adapter.initialize({
     dataDir: config.dataDir,
     sessionKey: config.sessionKey,
@@ -100,7 +105,7 @@ describe('engine probes', () => {
     expect(body.checks.every((check) => check.ok)).toBe(true);
   });
 
-  it('publishes a capability document that does not overclaim', async () => {
+  it('publishes a capability document that claims nothing undocumented', async () => {
     const response = await fetch(`${baseUrl}/version`);
     expect(response.status).toBe(200);
 
@@ -109,15 +114,37 @@ describe('engine probes', () => {
         media: boolean;
         qrLogin: boolean;
         pairingCodeLogin: boolean;
+        deliveryReceipts: boolean;
+        readReceipts: boolean;
         supportedSendTypes: string[];
+        unsupportedSendTypes: string[];
+        deferredSendTypes: string[];
       };
     };
 
-    // Phase 1: nothing is implemented, so nothing may be advertised.
-    expect(body.capabilities.media).toBe(false);
+    // Documented and implemented.
+    expect(body.capabilities.pairingCodeLogin).toBe(true);
+    expect(body.capabilities.supportedSendTypes.sort()).toEqual(
+      ['document', 'image', 'location', 'text', 'video'].sort(),
+    );
+
+    // Blocked by a documented gap, so they must stay false: QR (O1), delivery
+    // and read receipts (O3/O4).
     expect(body.capabilities.qrLogin).toBe(false);
-    expect(body.capabilities.pairingCodeLogin).toBe(false);
-    expect(body.capabilities.supportedSendTypes).toEqual([]);
+    expect(body.capabilities.deliveryReceipts).toBe(false);
+    expect(body.capabilities.readReceipts).toBe(false);
+
+    // A type the engine refuses is never advertised as supported, and the
+    // document distinguishes "no documented shape" from "documented but
+    // withheld" (L3.2 vs L3.3).
+    for (const type of ['sticker', 'contact', 'reaction']) {
+      expect(body.capabilities.supportedSendTypes).not.toContain(type);
+      expect(body.capabilities.unsupportedSendTypes).toContain(type);
+    }
+    for (const type of ['poll', 'album', 'audio', 'interactive']) {
+      expect(body.capabilities.supportedSendTypes).not.toContain(type);
+      expect(body.capabilities.deferredSendTypes).toContain(type);
+    }
   });
 });
 
@@ -163,23 +190,46 @@ describe('engine authentication', () => {
   });
 });
 
-describe('engine contract behaviour before Phase 2', () => {
-  it('answers a documented-but-unimplemented capability with a typed error, never a fake success', async () => {
+describe('engine contract behaviour', () => {
+  it('refuses a send to a device with no open session, with a typed conflict', async () => {
     const response = await signedFetch('/engine/v1/devices/dev1/send', {
       method: 'POST',
       body: { command_id: 'cmd_1', to: '628123456789', payload: { type: 'text', text: 'hello' } },
     });
 
-    expect(response.status).toBe(422);
+    // 409, not a 500 and not a fake 202: the documented send call requires an
+    // open socket, and this device has none.
+    expect(response.status).toBe(409);
+
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toBe('device_not_connected');
+  });
+
+  it('refuses to open a real socket when live connections are disabled', async () => {
+    const response = await signedFetch('/engine/v1/devices/dev1/connect', {
+      method: 'POST',
+      body: { method: 'pairing_code', phone: '6281234567890' },
+    });
+
+    // The test/CI configuration sets ENGINE_LIVE_CONNECTIONS=false. The engine
+    // must say so rather than return an "accepted" that opened nothing.
+    expect(response.status).toBe(503);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toBe('dependency_unavailable');
+  });
+
+  it('publishes observation diagnostics for the ledger, without inventing statuses', async () => {
+    const response = await signedFetch('/engine/v1/devices/dev1/observations');
+    expect(response.status).toBe(200);
 
     const body = (await response.json()) as {
-      error: string;
-      capability: string;
-      limitation_ref: string;
+      device_id: string;
+      observationCounts: Record<string, number>;
+      hasStoredSession: boolean;
     };
-    expect(body.error).toBe('unsupported_capability');
-    expect(body.capability).toBe('send_text');
-    expect(body.limitation_ref).toContain('BAILEYS_API_REFERENCE');
+    expect(body.device_id).toBe('dev1');
+    expect(body.observationCounts).toEqual({});
+    expect(body.hasStoredSession).toBe(false);
   });
 
   it('returns 400 for a malformed send payload instead of 500', async () => {
@@ -208,9 +258,12 @@ describe('engine contract behaviour before Phase 2', () => {
       body: { method: 'qr' },
     });
 
+    // QR is blocked until ledger entry O1 records the payload shape. The error
+    // names the exact entry so a caller can tell why, and no QR is rendered.
     expect(response.status).toBe(422);
-    const body = (await response.json()) as { capability: string };
-    expect(body.capability).toBe('connect');
+    const body = (await response.json()) as { capability: string; limitation_ref: string };
+    expect(body.capability).toBe('qr_login');
+    expect(body.limitation_ref).toContain('O1');
   });
 
   it('404s an unknown route with a JSON error envelope', async () => {

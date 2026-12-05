@@ -26,6 +26,18 @@ import { readiness } from './health.js';
 import { INTERNAL_HEADERS, verifyInternalRequest } from './auth/internal.js';
 import { UnsupportedCapabilityError } from './types/adapter.js';
 import type { WhatsAppEngineAdapter } from './types/adapter.js';
+import { DeviceLeaseConflictError } from './connection/lease.js';
+import {
+  DeviceLimitError,
+  DeviceNotConnectedError,
+  DeviceNotPairedError,
+  EngineShuttingDownError,
+  LiveConnectionsDisabledError,
+  PairingConflictError,
+  PairingNotAllowedError,
+  PairingRateLimitedError,
+  SendRejectedError,
+} from './types/errors.js';
 import { CONTRACT_VERSION, SERVICE_VERSION } from './version.js';
 
 declare module 'fastify' {
@@ -76,6 +88,8 @@ export interface ServerDeps {
   config: ResolvedConfig;
   logger: Logger;
   adapter: WhatsAppEngineAdapter;
+  /** Lease timing, surfaced on the status endpoint for diagnostics. */
+  lease?: { ttlMs: number; renewIntervalMs: number };
 }
 
 /** Maps an adapter error to an HTTP status + stable error envelope. */
@@ -97,6 +111,75 @@ function toErrorResponse(reply: FastifyReply, error: unknown): FastifyReply {
         path: issue.path.join('.'),
         message: issue.message,
       })),
+    });
+  }
+
+  // A send requires the documented "open" state; anything else is a conflict
+  // the caller can resolve by connecting the device.
+  if (error instanceof DeviceNotConnectedError || error instanceof DeviceNotPairedError) {
+    return reply.status(409).send({
+      error: 'device_not_connected',
+      message: error.message,
+    });
+  }
+
+  if (error instanceof DeviceLeaseConflictError) {
+    return reply.status(409).send({
+      error: 'device_leased',
+      message: error.message,
+    });
+  }
+
+  if (error instanceof PairingConflictError) {
+    return reply.status(409).send({
+      error: 'pairing_pending',
+      seconds_left: error.secondsLeft,
+      message: error.message,
+    });
+  }
+
+  if (error instanceof PairingRateLimitedError) {
+    return reply.status(429).send({
+      error: 'rate_limited',
+      message: error.message,
+    });
+  }
+
+  if (error instanceof PairingNotAllowedError) {
+    return reply.status(403).send({
+      error: 'forbidden',
+      message: error.message,
+    });
+  }
+
+  if (error instanceof DeviceLimitError) {
+    return reply.status(429).send({
+      error: 'quota_exceeded',
+      limit: error.limit,
+      message: error.message,
+    });
+  }
+
+  if (error instanceof LiveConnectionsDisabledError) {
+    // 503: the deployment, not the request, is why nothing was opened.
+    return reply.status(503).send({
+      error: 'dependency_unavailable',
+      message: error.message,
+    });
+  }
+
+  if (error instanceof EngineShuttingDownError) {
+    return reply.status(503).send({
+      error: 'dependency_unavailable',
+      message: error.message,
+    });
+  }
+
+  if (error instanceof SendRejectedError) {
+    return reply.status(502).send({
+      error: 'send_rejected',
+      rejection_code: error.rejectionCode,
+      message: error.message,
     });
   }
 
@@ -286,6 +369,36 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
       try {
         const health = await adapter.getAccountHealth(request.params.deviceId);
         return reply.send(health);
+      } catch (error) {
+        return toErrorResponse(reply, error);
+      }
+    },
+  );
+
+  /**
+   * Observation-ledger diagnostics.
+   *
+   * Reports which documented-but-unshaped events have been observed for a
+   * device. This is what closes §11 entries O3/O4/O5/O6: an operator runs a
+   * controlled session, reads this, and records the shape. It never reports a
+   * status, because the engine does not have one to report.
+   */
+  app.get<{ Params: { deviceId: string } }>(
+    '/engine/v1/devices/:deviceId/observations',
+    async (request, reply) => {
+      try {
+        if (!adapter.diagnostics) {
+          return reply.status(501).send({
+            error: 'unsupported_capability',
+            capability: 'observations',
+            message: 'This adapter does not expose diagnostics.',
+          });
+        }
+        const diagnostics = await adapter.diagnostics(request.params.deviceId);
+        return reply.send({
+          device_id: request.params.deviceId,
+          ...diagnostics,
+        });
       } catch (error) {
         return toErrorResponse(reply, error);
       }

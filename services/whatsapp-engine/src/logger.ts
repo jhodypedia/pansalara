@@ -83,3 +83,40 @@ export function scrubSecrets<T>(input: T, seen = new WeakSet<object>()): T {
   }
   return output as T;
 }
+
+/**
+ * Device-scoped log sink.
+ *
+ * The adapter must be constructible without the HTTP layer (that is what makes
+ * the contract tests possible), but it still needs somewhere to record what
+ * happened. This is that seam: `configure()` is called once at boot with the
+ * process logger, and every device log goes through it with the device id
+ * attached.
+ *
+ * Pairing codes and QR payloads are in the redaction list, so a log line can
+ * never carry a credential even if a call site passes one by mistake.
+ */
+class DeviceLogSink {
+  private logger: Logger | null = null;
+  private fallback = pino({ level: process.env['ENGINE_LOG_LEVEL'] ?? 'info' });
+
+  configure(logger: Logger): void {
+    this.logger = logger;
+  }
+
+  /** The pino instance handed to the package, so its logs share our redaction. */
+  pino(): Logger {
+    return this.logger ?? this.fallback;
+  }
+
+  log(
+    level: 'info' | 'warn' | 'error',
+    message: string,
+    fields: Record<string, unknown> = {},
+  ): void {
+    const target = this.logger ?? this.fallback;
+    target[level](fields, message);
+  }
+}
+
+export const DefaultDeviceLogger = new DeviceLogSink();

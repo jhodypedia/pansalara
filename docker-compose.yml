@@ -117,6 +117,12 @@ services:
       ENGINE_INTERNAL_KEY_ID: ${ENGINE_INTERNAL_KEY_ID:-dev}
       ENGINE_INTERNAL_KEY_SECRET: ${ENGINE_INTERNAL_KEY_SECRET:?ENGINE_INTERNAL_KEY_SECRET is required}
       ENGINE_LIVE_CONNECTIONS: ${ENGINE_LIVE_CONNECTIONS:-false}
+      ENGINE_MAX_DEVICES: ${ENGINE_MAX_DEVICES:-50}
+      # Required in production: a second worker must be refused, not allowed to
+      # open a socket on the same auth state (L2.5).
+      ENGINE_REDIS_URL: redis://redis:6379
+      ENGINE_LEASE_TTL_MS: ${ENGINE_LEASE_TTL_MS:-30000}
+      ENGINE_LEASE_RENEW_MS: ${ENGINE_LEASE_RENEW_MS:-10000}
       DATABASE_URL: postgres://${POSTGRES_USER:-elena}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-elena}
       REDIS_URL: redis://redis:6379
     volumes:

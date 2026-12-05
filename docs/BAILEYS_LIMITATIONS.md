@@ -97,6 +97,24 @@ Consequences accepted by this platform, not worked around:
   never logged, never included in an export. Backups of the engine volume are encrypted
   separately from database backups.
 
+### L1.6 The documented store owns a plaintext file while a session is live
+
+- **Documented behaviour.** `useSqliteAuthState({ dbPath })` opens `dbPath` itself and keeps the
+  handle for the life of the session. The README does not offer an option to hand the store an
+  already-open handle, a custom key, or a passphrase.
+- **Impact.** Application-level encryption of the auth database **cannot** cover a connected
+  device: the documented store needs the file in plaintext on disk while it runs. Claiming
+  "sessions are always encrypted at rest" would be false.
+- **What the engine actually does.** The file lives in an engine-owned `0700` directory that is
+  never served over HTTP and never logged. When a device is **not** connected the plaintext file
+  is removed and replaced by an AES-256-GCM sealed counterpart (`session.db.enc`, key derived
+  per device from `ENGINE_SESSION_KEY` via HKDF-SHA256), so idle credentials are encrypted at
+  rest and a truncated or edited sealed file fails authentication rather than yielding a
+  half-valid credential. A failed open is a hard error: the engine never silently starts a fresh
+  session, because that would unlink the user's device without anyone asking.
+- **Verified failure mode.** Tests cover: no plaintext remains after sealing; a byte-identical
+  restore; wrong-key open refuses; a device id that could escape the data directory is rejected.
+
 ---
 
 ## L2. Connection lifecycle limitations
@@ -128,8 +146,7 @@ forwarded-from-channel, status broadcasts, and the `MB`-builder interactive type
 | Type | Documented status | Platform treatment |
 |---|---|---|
 | `stickerMessage` / `lottieStickerMessage` / `audioStickerMessage` | listed as message types; no send example. S2 states `audioStickerMessage` and `stickerMessage.audioMessage` are decodable but **nothing renders them** and they should be treated as "fields to recognize, not to send" | Not exposed; inbound only recorded as `UNSUPPORTED_TYPE` |
-| `audioMessage` | listed; no `sendMessage` example | Not exposed; capability error `send_audio` |
-| `contactMessage`, `contactsArrayMessage` | listed; no send example | Not exposed; capability error `send_contact` |
+| `contactMessage`, `contactsArrayMessage` | listed as message types; **no `sendMessage` example** anywhere in S2 (they appear only in the inbound parse table) | Not exposed; capability error `send_contact` |
 | `reactionMessage` / `encReactionMessage` | listed; reaction *events* are documented but the send shape is not | Not exposed as a send; reactions are received and displayed |
 | `ptvMessage`, `eventMessage`, `musicMessage`, `stickerPackMessage`, `liveLocationMessage` | listed only | Not exposed |
 | `templateMessage`, `highlyStructuredMessage` | listed only | Not exposed |
@@ -153,10 +170,36 @@ documentation-only policy forbids. The composer's type list is generated from
 | Image+video pair | S2: linking via `associationType: MOTION_PHOTO`, rendering depends entirely on the receiving client. |
 | Status text fonts | S2: eight font values are validated, but WhatsApp Web has **no font-family mapping** for any of them — styled on phone, plain on Web. |
 
-**Platform treatment:** view-once text is not offered. Polls are offered with
-`selectableCount` only (the one setting S2 says is never gated); `hideVoter`/`canAddOption`/
-`endDate` are exposed behind an "experimental" flag with the documented warning. Album-level
-caption is not exposed. The image+video pair is not exposed as a campaign type.
+**Platform treatment:** view-once text is not offered. Album-level caption is not exposed, and an
+album must carry ≥ 2 items (documented). The image+video pair is not exposed as a campaign type.
+Status text fonts are not exposed (the platform does not post statuses in this phase).
+
+**Polls — documented send shape, deliberately not exposed yet.** S2 §Polling gives the exact
+`sendMessage` shape (`poll: { name, values, selectableCount, hideVoter?, canAddOption?, endDate? }`),
+so a poll send *is* a documented capability. It is **not** in `SUPPORTED_SEND_TYPES` for a different
+reason: every one of those settings except `selectableCount` is gated on the **receiver's** account
+flags, and when a flag is off the whole poll degrades to an "unsupported message" placeholder on
+their device (documented above). Exposing it as a normal campaign type would let an operator send
+campaigns that silently arrive as placeholders for some recipients. It is therefore deferred to the
+composer work in a later phase, where it can be labelled experimental per L3.3, rather than
+advertised now as a reliable send type.
+
+**Album — documented send shape, not exposed in this phase.** S2 §Pesan Album documents
+`album: [ { image|video: { url }, caption? }, … ]` with a per-album caption. It is a documented
+capability; it is left out of Phase 2's adapter surface because no platform feature sends albums
+yet, and an untested send path is worse than an absent one. Recorded here so the mapping is not
+lost.
+
+**Audio (voice notes and `song`) — documented send shape, not exposed in this phase.** S2 shows
+`sendMessage(jid, { audio: { url }, mimetype, ptt? })` and a `song: { audio, artwork, title,
+author }` variant that adds a card. It is a documented capability, so it is **not** in the
+"undocumented" table above; it is deferred for these documented reasons:
+- A voice note must be **opus in an Ogg container**; S2 states nothing transcodes, and handing an
+  mp3 to `ptt: true` produces a log warning and a bubble that may not play.
+- The `song` variant rides on `externalAdReply`, and S2 states a receiving consumer account with
+  the emphasis prop active **discards the entire audio message**, not just the artwork.
+Those are recipient-dependent rendering hazards, not transmission gaps. A later phase that adds
+audio must surface both warnings, which is why it is not silently enabled here.
 
 ### L3.4 Message content requires normalization
 

@@ -3,17 +3,41 @@
  *
  * Boot order is deliberate:
  *   1. resolve + validate configuration (fail loudly, before any socket)
- *   2. create the logger
- *   3. construct and initialize the adapter (validates data dir, session key)
- *   4. start the HTTP server and only then announce readiness
- *   5. on SIGTERM/SIGINT: stop accepting, drain in-flight requests, shut the
- *      adapter down, exit
+ *   2. create the logger and point the device log sink at it
+ *   3. choose the lease store (Redis when configured, in-process otherwise)
+ *   4. construct and initialize the adapter (validates data dir, session key,
+ *      probes the optional image library)
+ *   5. start the HTTP server and only then announce readiness
+ *   6. on SIGTERM/SIGINT: stop accepting, drain in-flight sends (recording them
+ *      as UNKNOWN rather than retrying), seal sessions, exit
  */
 
 import { resolveConfig, ConfigError } from './config.js';
-import { createLogger } from './logger.js';
+import { createLogger, DefaultDeviceLogger } from './logger.js';
 import { createAdapter } from './adapters/elaina-baileys.adapter.js';
 import { buildServer } from './server.js';
+import {
+  MemoryLeaseStore,
+  RedisLeaseStore,
+  type LeaseStore,
+  type RedisLike,
+} from './connection/lease.js';
+
+async function buildLeaseStore(redisUrl: string): Promise<LeaseStore> {
+  if (!redisUrl) {
+    return new MemoryLeaseStore();
+  }
+
+  // Imported lazily so a single-process deployment does not need the driver.
+  const { createClient } = await import('redis');
+  const client = createClient({ url: redisUrl });
+  client.on('error', () => {
+    // Lease failures are handled per call; a connection error must not crash
+    // the process, and the client reconnects on its own.
+  });
+  await client.connect();
+  return new RedisLeaseStore(client as unknown as RedisLike);
+}
 
 async function main(): Promise<void> {
   let config;
@@ -30,7 +54,18 @@ async function main(): Promise<void> {
   }
 
   const logger = createLogger(config);
-  const adapter = createAdapter();
+  DefaultDeviceLogger.configure(logger);
+
+  const leaseStore = await buildLeaseStore(config.redisUrl);
+  if (config.redisUrl) {
+    logger.info('per-device leases use Redis');
+  } else {
+    logger.warn(
+      'ENGINE_REDIS_URL is not set: device leases are in-process only. Run exactly one engine replica, or two workers could open the same session.',
+    );
+  }
+
+  const adapter = createAdapter({ leaseStore });
 
   try {
     await adapter.initialize({
@@ -46,7 +81,12 @@ async function main(): Promise<void> {
     return;
   }
 
-  const app = await buildServer({ config, logger, adapter });
+  const app = await buildServer({
+    config,
+    logger,
+    adapter,
+    lease: { ttlMs: config.leaseTtlMs, renewIntervalMs: config.leaseRenewMs },
+  });
 
   let shuttingDown = false;
 
@@ -58,6 +98,7 @@ async function main(): Promise<void> {
 
     try {
       await app.close();
+      // Drain and seal every device before exiting.
       await adapter.shutdown();
       logger.info('shutdown complete');
       process.exit(0);

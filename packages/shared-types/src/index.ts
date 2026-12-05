@@ -38,7 +38,16 @@ export type DeviceStatus = (typeof DEVICE_STATUSES)[number];
  */
 export const DEVICE_STATUS_TRANSITIONS: Readonly<Record<DeviceStatus, readonly DeviceStatus[]>> = {
   CREATED: ['INITIALIZING', 'ERROR'],
-  INITIALIZING: ['WAITING_FOR_QR', 'WAITING_FOR_PAIRING', 'CONNECTED', 'AUTHENTICATION_FAILED', 'ERROR'],
+  // DISCONNECTED from INITIALIZING is the operator cancelling a connect that
+  // has not reached `open` yet — a legitimate action, not an illegal edge.
+  INITIALIZING: [
+    'WAITING_FOR_QR',
+    'WAITING_FOR_PAIRING',
+    'CONNECTED',
+    'DISCONNECTED',
+    'AUTHENTICATION_FAILED',
+    'ERROR',
+  ],
   WAITING_FOR_QR: ['CONNECTED', 'DISCONNECTED', 'AUTHENTICATION_FAILED', 'ERROR'],
   WAITING_FOR_PAIRING: ['CONNECTED', 'DISCONNECTED', 'AUTHENTICATION_FAILED', 'ERROR'],
   CONNECTED: ['DISCONNECTED', 'LOGGED_OUT', 'ERROR'],
@@ -231,7 +240,23 @@ export const SUPPORTED_SEND_TYPES = [
 
 export type SupportedSendType = (typeof SUPPORTED_SEND_TYPES)[number];
 
-/** Types named by the package but with no documented send shape. */
+/**
+ * Types the engine refuses to send.
+ *
+ * Two distinct reasons are folded into one list, and `BAILEYS_LIMITATIONS.md` L3.2/L3.3 records
+ * which is which, because they are not interchangeable in a review:
+ *
+ *  - **No documented send shape.** `sticker`, `contact`, `reaction`, `view_once_text`. S2 lists
+ *    these as message types but never shows a `sendMessage` payload for them, so sending would be
+ *    a guess. These are permanent until the documentation changes.
+ *  - **Documented, deliberately deferred.** `poll`, `album`, `interactive`. S2 *does* document
+ *    send shapes for these; they are withheld because of recipient-side rendering hazards and
+ *    gating (poll settings are gated per receiving account; album-level caption is a wire
+ *    fingerprint; a builder's return value is not documented for every builder). Each can be
+ *    enabled in a later phase by changing policy, not by discovering a shape.
+ *
+ * A reviewer must not read this list as "the package cannot do these".
+ */
 export const UNSUPPORTED_SEND_TYPES = [
   'sticker',
   'audio',
@@ -244,6 +269,17 @@ export const UNSUPPORTED_SEND_TYPES = [
 ] as const;
 
 export type UnsupportedSendType = (typeof UNSUPPORTED_SEND_TYPES)[number];
+
+/**
+ * Send types S2 documents but the platform deliberately withholds.
+ *
+ * Kept separate from `UNSUPPORTED_SEND_TYPES` so a reviewer — and the capability document a
+ * client reads — can tell "the package cannot do this" apart from "we chose not to enable this
+ * yet, and here is why". Enabling one is a policy change, not a discovery.
+ */
+export const DEFERRED_SEND_TYPES = ['poll', 'album', 'audio', 'interactive'] as const;
+
+export type DeferredSendType = (typeof DEFERRED_SEND_TYPES)[number];
 
 export interface MediaRef {
   bucket: string;
@@ -312,7 +348,10 @@ export interface EngineCapabilities {
   qrLogin: boolean;
   pairingCodeLogin: boolean;
   supportedSendTypes: SupportedSendType[];
+  /** No documented send shape — sending would be a guess. */
   unsupportedSendTypes: UnsupportedSendType[];
+  /** Documented but deliberately not enabled; see BAILEYS_LIMITATIONS.md L3.2/L3.3. */
+  deferredSendTypes: DeferredSendType[];
   /** Delivery/read receipt mapping verified? Drives `delivered_supported`. */
   deliveryReceipts: boolean;
   readReceipts: boolean;

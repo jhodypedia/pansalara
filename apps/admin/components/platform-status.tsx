@@ -37,8 +37,10 @@ type LoadState =
 export function PlatformStatus() {
   const [state, setState] = useState<LoadState>({ kind: "loading" });
 
+  // Every state update lands inside a promise callback, never synchronously in
+  // the effect body, so no render is cascaded from a render. The initial state
+  // is already `loading`, so nothing needs resetting on mount.
   const load = useCallback(async () => {
-    setState({ kind: "loading" });
     try {
       const [ready, version] = await Promise.all([
         apiFetch<ReadyPayload>("/ready"),
@@ -57,13 +59,42 @@ export function PlatformStatus() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [ready, version] = await Promise.all([
+          apiFetch<ReadyPayload>("/ready"),
+          apiFetch<VersionPayload>("/version"),
+        ]);
+        if (cancelled) return;
+        setState({ kind: "ready", ready: ready.data, version: version.data });
+      } catch (error) {
+        if (cancelled) return;
+        setState({
+          kind: "error",
+          error:
+            error instanceof ApiError
+              ? error
+              : new ApiError(0, "INTERNAL_ERROR", "Unexpected client error.", { code: "INTERNAL_ERROR" }, null),
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // An explicit retry is a user event, so returning to the loading state here is
+  // correct and cannot cascade.
+  const refresh = useCallback(() => {
+    setState({ kind: "loading" });
     void load();
   }, [load]);
 
   const retry = (
     <button
       type="button"
-      onClick={() => void load()}
+      onClick={refresh}
       className="rounded-[var(--elena-radius-md)] border border-[var(--elena-border)] px-3 py-1.5 text-xs font-medium text-[var(--elena-text)] hover:bg-[var(--elena-surface-muted)]"
     >
       Refresh

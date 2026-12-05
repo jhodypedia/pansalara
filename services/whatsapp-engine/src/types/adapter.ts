@@ -146,6 +146,19 @@ export interface WhatsAppEngineAdapter {
 
   onEvent(listener: EngineEventListener): () => void;
   shutdown(): Promise<void>;
+
+  /**
+   * Optional diagnostics, deliberately outside the send path.
+   *
+   * Exposed by the concrete adapter for the engine's status endpoint so an
+   * operator can see what the observation ledger is collecting (which events
+   * were seen but could not be interpreted because their shapes are
+   * undocumented) without that counting as a capability.
+   */
+  diagnostics?(deviceId: string): Promise<{
+    observationCounts: Record<string, number>;
+    hasStoredSession: boolean;
+  }>;
 }
 
 /** Convenience: the send-type partitions the composer must respect. */
