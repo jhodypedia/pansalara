@@ -87,6 +87,30 @@ return [
     ],
 
     /*
+    | Messaging. `media_disk` names a Laravel filesystem disk: `local` in
+    | development, `s3` in production. Media is content-addressed, so switching
+    | disks does not change object keys.
+    */
+    'messaging' => [
+        'media_disk' => env('ELENA_MEDIA_DISK', 'local'),
+
+        /*
+        | Reconciler deadlines, in seconds.
+        |
+        | `accept_deadline_seconds` is how long an attempt may sit in
+        | DISPATCHING before the platform concludes it will never learn what
+        | happened. It must be comfortably longer than the gateway's own
+        | timeout to the engine, or the reconciler would race a call that is
+        | simply slow rather than lost.
+        |
+        | `outcome_deadline_seconds` is how long a DISPATCHED attempt waits for
+        | a status event before it is called ambiguous.
+        */
+        'accept_deadline_seconds' => (int) env('ELENA_ACCEPT_DEADLINE_SECONDS', 120),
+        'outcome_deadline_seconds' => (int) env('ELENA_OUTCOME_DEADLINE_SECONDS', 120),
+    ],
+
+    /*
     | Campaign scheduling floors. These mirror packages/shared-types so the API
     | and the scheduler enforce the same bounds.
     */

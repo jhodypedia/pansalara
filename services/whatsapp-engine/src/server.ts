@@ -90,6 +90,15 @@ export interface ServerDeps {
   adapter: WhatsAppEngineAdapter;
   /** Lease timing, surfaced on the status endpoint for diagnostics. */
   lease?: { ttlMs: number; renewIntervalMs: number };
+  /**
+   * The event forwarder, when one is configured. Surfaced on `/engine/v1/status`
+   * so an operator can see whether events are actually leaving the process: a
+   * growing buffer is the difference between a quiet system and a disconnected
+   * one, and both look identical from the outside.
+   */
+  forwarder?: {
+    stats(): { forwarded: number; dropped: number; failed: number; buffered: number };
+  } | null;
 }
 
 /** Maps an adapter error to an HTTP status + stable error envelope. */
@@ -279,6 +288,10 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     contract_version: CONTRACT_VERSION,
     node: process.version,
     capabilities: adapter.capabilities(),
+    // A non-null forwarder with a growing `buffered` count is a control-plane
+    // problem, not a quiet engine. Reporting it here makes that difference
+    // visible without reading logs.
+    event_forwarding: deps.forwarder ? deps.forwarder.stats() : null,
   }));
 
   /* ------------------------------------------------------------------ */

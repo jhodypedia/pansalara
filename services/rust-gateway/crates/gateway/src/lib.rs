@@ -16,5 +16,7 @@
 pub mod app;
 pub mod auth_layer;
 pub mod body;
+pub mod events;
+pub mod messages;
 
 pub use app::{router, AppState};

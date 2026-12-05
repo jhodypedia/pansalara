@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use elena_shared::health;
@@ -37,6 +37,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     // to routes that actually exist.
     let internal = Router::new()
         .route("/internal/v1/whoami", get(whoami))
+        .route("/internal/v1/messages", post(crate::messages::ingest))
+        .route("/internal/v1/engine/events", post(crate::events::ingest_events))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::auth_layer::require_internal_auth,

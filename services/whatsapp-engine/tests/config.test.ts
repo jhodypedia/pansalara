@@ -95,9 +95,46 @@ describe('resolveConfig', () => {
       NODE_ENV: 'production',
       ENGINE_SESSION_KEY: 'k'.repeat(44),
       ENGINE_INTERNAL_KEY_SECRET: 'a-real-secret-value',
+      ENGINE_GATEWAY_URL: 'http://rust-gateway:7200',
+      ENGINE_GATEWAY_KEY_SECRET: 'a-real-gateway-secret',
     });
 
     expect(config.nodeEnv).toBe('production');
     expect(config.sessionKey).toHaveLength(44);
+    expect(config.gatewayUrl).toBe('http://rust-gateway:7200');
+  });
+
+  it('refuses to start in production without a gateway to forward events to', () => {
+    // The engine produces events and keeps no database. Without a gateway they
+    // are produced and discarded, so an inbound message would never reach an
+    // inbox — a failure that looks like "WhatsApp is quiet" rather than a
+    // misconfiguration, which is why it is a hard start-up error.
+    expect(() =>
+      resolveConfig({
+        ...base,
+        NODE_ENV: 'production',
+        ENGINE_SESSION_KEY: 'k'.repeat(44),
+        ENGINE_INTERNAL_KEY_SECRET: 'a-real-secret-value',
+        ENGINE_GATEWAY_KEY_SECRET: 'a-real-gateway-secret',
+      }),
+    ).toThrow(/ENGINE_GATEWAY_URL/);
+  });
+
+  it('refuses the development gateway secret in production', () => {
+    expect(() =>
+      resolveConfig({
+        ...base,
+        NODE_ENV: 'production',
+        ENGINE_SESSION_KEY: 'k'.repeat(44),
+        ENGINE_INTERNAL_KEY_SECRET: 'a-real-secret-value',
+        ENGINE_GATEWAY_URL: 'http://rust-gateway:7200',
+      }),
+    ).toThrow(/ENGINE_GATEWAY_KEY_SECRET/);
+  });
+
+  it('leaves forwarding disabled when no gateway is configured outside production', () => {
+    const config = resolveConfig(base());
+
+    expect(config.gatewayUrl).toBe('');
   });
 });

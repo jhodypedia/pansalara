@@ -20,6 +20,10 @@ pub struct Config {
     pub database_max_connections: u32,
     pub redis_url: String,
     pub engine_url: String,
+    /// The Laravel control plane. The gateway forwards state changes it observed
+    /// to Laravel rather than writing Laravel's domain tables itself: one writer
+    /// per column is what keeps `messages.status` free of races.
+    pub core_url: String,
     pub engine_key_id: String,
     pub engine_key_secret: String,
     pub internal_keys: HashMap<String, String>,
@@ -69,6 +73,7 @@ impl Config {
                 .context("DATABASE_MAX_CONNECTIONS must be a number")?,
             redis_url: env_or("REDIS_URL", "redis://127.0.0.1:6379"),
             engine_url: env_or("ENGINE_URL", "http://127.0.0.1:7100"),
+            core_url: env_or("CORE_URL", "http://127.0.0.1:7321"),
             engine_key_id: env_or("ENGINE_KEY_ID", "dev"),
             engine_key_secret: env_or("ENGINE_KEY_SECRET", "dev-secret"),
             internal_keys,

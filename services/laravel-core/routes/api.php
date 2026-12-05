@@ -5,10 +5,13 @@ use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\PasswordResetController;
 use App\Http\Controllers\Devices\DeviceController;
 use App\Http\Controllers\HealthController;
+use App\Http\Controllers\Internal\InternalMessagingController;
+use App\Http\Controllers\Messages\MessageController;
 use App\Http\Controllers\NavigationController;
 use App\Http\Controllers\Platform\PlatformController;
 use App\Http\Middleware\EstablishTenantContext;
 use App\Http\Middleware\ResolveAccountContext;
+use App\Http\Middleware\VerifyInternalSignature;
 use Illuminate\Support\Facades\Route;
 
 /*
@@ -198,5 +201,75 @@ Route::prefix('v1')->group(function (): void {
                 ->middleware('permission:device.logs.view')
                 ->name('observations');
         });
+
+        /*
+        | Messages.
+        |
+        | Sends answer `202` — accepted and queued — never `200`. The platform does
+        | not know yet whether WhatsApp took the message, and a response that says
+        | "sent" would be claiming something it has not observed.
+        |
+        | `message.send` gates every send endpoint; `message.view` gates the log.
+        | Retry needs `message.retry` on top of `message.send`, because pushing a
+        | failed message back onto the queue is a distinct action a reviewer may
+        | want restricted.
+        */
+        Route::prefix('messages')->name('api.v1.messages.')->group(function (): void {
+            Route::get('/', [MessageController::class, 'index'])
+                ->middleware('permission:message.view')
+                ->name('index');
+
+            Route::get('/capabilities', [MessageController::class, 'capabilities'])
+                ->middleware('permission:message.view')
+                ->name('capabilities');
+
+            Route::post('/send-text', [MessageController::class, 'sendText'])
+                ->middleware('permission:message.send')
+                ->name('send-text');
+
+            Route::post('/send-image', [MessageController::class, 'sendImage'])
+                ->middleware('permission:message.send')
+                ->name('send-image');
+
+            Route::post('/send-video', [MessageController::class, 'sendVideo'])
+                ->middleware('permission:message.send')
+                ->name('send-video');
+
+            Route::post('/send-document', [MessageController::class, 'sendDocument'])
+                ->middleware('permission:message.send')
+                ->name('send-document');
+
+            Route::post('/send-location', [MessageController::class, 'sendLocation'])
+                ->middleware('permission:message.send')
+                ->name('send-location');
+
+            Route::get('/{message}', [MessageController::class, 'show'])
+                ->middleware('permission:message.view')
+                ->name('show');
+
+            Route::post('/{message}/retry', [MessageController::class, 'retry'])
+                ->middleware(['permission:message.send', 'permission:message.retry'])
+                ->name('retry');
+        });
+    });
+});
+
+/*
+| Internal service surface.
+|
+| Called by the Rust gateway and the events service, never by a client. The
+| signature is the credential; there is no user token and no tenant header.
+|
+| Deliberately outside the `v1` prefix: this is not part of the public contract,
+| and versioning it alongside the customer API would suggest a client may depend
+| on it. The `v1` here versions the internal protocol between our own services.
+*/
+Route::prefix('internal/v1')->name('internal.')->group(function (): void {
+    Route::middleware(VerifyInternalSignature::class)->group(function (): void {
+        Route::post('/messages/inbound', [InternalMessagingController::class, 'inbound'])
+            ->name('messages.inbound');
+
+        Route::post('/messages/status', [InternalMessagingController::class, 'status'])
+            ->name('messages.status');
     });
 });

@@ -1,8 +1,9 @@
 # DEVELOPMENT_PLAN.md
 
 **Project:** Elena — Enterprise WhatsApp API & Automation Platform
-**Status:** Phase 4 complete (device management; real-device pairing blocked by environment).
-288 automated tests green. See §8 for the verified report; Phases 5–14 remain.
+**Status:** Phase 5 complete (single sends, inbound pipeline, status pipeline, reconciler;
+real-device delivery blocked by environment). 359 automated tests green. See §8 for the
+verified report; Phases 6–14 remain.
 **Companions:** `ARCHITECTURE.md`, `DATABASE.md`, `docs/BAILEYS_API_REFERENCE.md`, `docs/BAILEYS_LIMITATIONS.md`
 
 ---
@@ -199,7 +200,7 @@ reset session requires confirmation and clears credentials; no credential appear
 
 ---
 
-### PHASE 5 — Messaging engine (single sends)
+### PHASE 5 — Messaging engine (single sends) — **complete** (delivery evidence blocked by environment)
 
 Tasks:
 
@@ -1018,6 +1019,161 @@ Remaining work:
   None from Phase 4 except the blocked real-device pairing above.
 
 Next phase: PHASE 5 — Messaging engine (single sends).
+```
+
+### PHASE 5 — Messaging engine (single sends) — **complete** (delivery evidence blocked by environment)
+
+```
+PHASE 5 — Messaging engine (single sends)
+Completed features:
+  The full single-send path from HTTP intent to a recorded, classified outcome, plus the
+  inbound pipeline and the status pipeline that feed it back.
+
+  Send path: POST /api/v1/messages/send-{text,image,video,document,location} validates in a
+  fixed order and answers 202 with a QUEUED message — never 200, because the platform has
+  observed nothing at that point. The gateway dispatches, the engine is called, and the
+  result is classified as one of exactly three things: a definite refusal (FAILED, retryable),
+  a documented send (SENT), or an outcome nobody established (UNKNOWN + an open reconciliation
+  task). The third is never retried. That distinction is the core of this phase.
+
+  Inbound: engine event -> gateway (signed batch, per-device sequence, deduplicated by
+  event_id) -> Laravel internal endpoint -> contact, conversation and message rows. A
+  redelivered event is a no-op; a group JID creates a conversation but not a contact.
+
+  Status: forward-only application of message.status events. UNKNOWN is terminal — a late
+  SENT for an ambiguous send does not silently declare success, because a human or a later
+  observation resolves that, not an event.
+
+  Reconciler: every minute, attempts stuck past their deadline become UNKNOWN with a task.
+  This is the correctness backstop — the dispatcher is an optimiser.
+
+Implemented files:
+  Migrations (7)   contacts/consent/suppressions + the eligibility view; messages,
+                   message_status_history, message_media, reconciliation_tasks,
+                   idempotency_records; dispatch_attempts; conversations + notes; RLS for all
+                   11 tables; event_id on whatsapp_device_events.
+  Models (11)      Contact, ContactConsent, ContactSuppression, Message, MessageStatusHistory,
+                   MessageMedia, ReconciliationTask, Conversation, ConversationNote,
+                   IdempotencyRecord, DispatchAttempt.
+  Support          MessageTypes, MediaInspector, ConsentGate, ConsentService, PhoneNumber,
+                   Idempotency, MessageService, MessageStatusWriter, Dispatcher,
+                   DispatchReconciler, MediaStore, InboundProcessor, StatusEventApplier.
+  HTTP             MessageController (5 send verbs, index, show, retry, capabilities),
+                   InternalMessagingController (inbound, status), VerifyInternalSignature.
+  Requests         SendTextRequest, SendMediaRequest, SendLocationRequest.
+  Rust             crates/gateway/src/messages.rs (dispatch), events.rs (event ingestion),
+                   reconcile omitted on purpose — see below.
+  Node             src/events/forwarder.ts (bounded per-device batching, clock-seeded
+                   sequence, exponential backoff) wired into index.ts and server.ts.
+  Ops              app/Console/Commands/ReconcileDispatches.php, routes/console.php schedule,
+                   docker-compose scheduler service + the CORE_URL / ENGINE_GATEWAY_* wiring
+                   the event path needs.
+
+Database changes:
+  messages                  status is a cache of the newest history row; engine_message_id is
+                            the join key to engine events; command_id is the structural
+                            duplicate-send guard.
+  message_status_history    append-only. event_id is text, not uuid: the engine generates its
+                            own ids and is not required to use this platform's format. A
+                            unique partial index makes a redelivered event a no-op.
+  dispatch_attempts         written by the gateway, read here. Partial index on the two open
+                            statuses so the reconciler's scan is cheap.
+  contact_suppressions      outranks contacts.consent_status, which is only ever written by
+                            ConsentService.
+  v_campaign_eligible_contacts  one eligibility predicate, security_invoker, shared by the send
+                            gate now and the Phase 6 materialiser later.
+  message_media             metadata only; bytes live in object storage under a
+                            content-addressed key.
+  RLS                       every table enabled + forced; cross-tenant reads need an
+                            affirmative platform_bypass GUC.
+
+API changes:
+  POST /api/v1/messages/send-text         202 QUEUED | 402 quota | 409 consent/device | 422
+  POST /api/v1/messages/send-image        202 (multipart) | same refusals
+  POST /api/v1/messages/send-video        202 (multipart)
+  POST /api/v1/messages/send-document     202 (multipart)
+  POST /api/v1/messages/send-location     202
+  GET  /api/v1/messages                   tenant-scoped, filterable
+  GET  /api/v1/messages/{public_id}       detail + history + attempts + delivery_supported:false
+  POST /api/v1/messages/{public_id}/retry retry from FAILED only
+  GET  /api/v1/messages/capabilities      what can and cannot be sent, with the reason
+  POST /api/internal/v1/messages/inbound  signed; engine -> gateway -> here
+  POST /api/internal/v1/messages/status   signed; forward-only application
+  Internal routes live outside v1 on purpose: they are not a customer contract, and mixing
+  them into the versioned surface would promise them stability the platform does not intend.
+  Idempotency-Key is honoured on every send: same key + same body replays the first answer,
+  same key + different body is a 409.
+
+Tests executed:
+  PHP (PHPUnit)  201 tests, 1063 assertions (was 155). New: SendMessageTest (24),
+                 InboundAndStatusTest (13), DispatchReconcilerTest (9).
+  Node (Vitest)  106 tests (was 97). New: forwarder (6), config production-gate (3).
+  Rust (cargo)   52 tests (was 36). New: events_test (8) — status forwarding, duplicate
+                 event_id, stale sequence, inbound forwarding, QR scrubbing, unknown device,
+                 mixed-device batch refusal, unsigned batch.
+  Guards         adapter-imports (17 files), no-gradient (20 files), Pint, ESLint,
+                 clippy -D warnings, OpenAPI drift — all green.
+
+Test results:
+  All green. 359 automated tests (201 PHP + 106 Node + 52 Rust), 0 failures.
+  Real defects found and fixed during the phase:
+    1. **The internal signature middleware hashed mixed-case header names.** `verify()`
+       addresses headers by their lowercased form, so every signed request from the gateway
+       would have been refused with `missing_headers` — a 401 that looks like a wrong secret.
+       Found by the first signed test, which is why the test signs exactly as Rust does rather
+       than calling the controller directly.
+    2. **`message_status_history.event_id` was declared `uuid`.** Engine event ids are opaque
+       strings; the first real one aborted the insert with `invalid input syntax for type
+       uuid`, turning an ordinary status event into a 500. It is `text` now.
+    3. **`Message` had no `public_id` generator.** Two writers already existed (the API and the
+       inbound pipeline) and both relied on the factory; the inbound path hit the NOT NULL
+       constraint. Generated in a `creating` hook so a third writer cannot forget.
+    4. **`alreadyApplied()` ran outside any tenant context.** `message_status_history` is
+       RLS-protected, so the duplicate check saw zero rows and always answered "not applied" —
+       a deduplicator that silently never deduplicated. The message is now resolved first and
+       the check runs inside its tenant.
+    5. **`$device->tenant` / `$message->tenant` were read lazily after the scope closed.**
+       `tenants` admits nothing without a tenant or user GUC, so the relation came back null
+       and the write was skipped. Both now load the tenant inside the platform scope.
+    6. **`Tenant::query()->find()` in the reconciler returned null for the same reason**, so
+       the first version of the reconciler silently did nothing — the worst possible failure
+       for a correctness backstop. Caught by a test that asserts a task is actually opened.
+    7. **Conversation preview tied on second-precision timestamps.** Two messages in the same
+       second could leave the earlier one as the preview. Ordered by `(created_at, id)` now,
+       and the same fix applied to the status history reader.
+    8. **`ON CONFLICT (event_id)` needed the partial index predicate** in the Rust event
+       store; without it every batch failed with a constraint error rather than deduplicating.
+    9. **The Node forwarder sent camelCase** while the wire contract is snake_case, so every
+       forwarded event arrived with no usable `event_id`. Mapping is now explicit.
+    Two process notes: `withHeaders()` does not apply to a bare `call()` (only `json()` merges
+    default headers), and two new test classes were missing `RefreshDatabase`, which made
+    assertions depend on execution order.
+
+Known limitations:
+  - **The exit criterion "every documented message type sends" is met against a mocked engine,
+    not a real phone.** No authorized WhatsApp session exists in this environment, so O1–O9
+    stay open and the same environment constraint as Phases 2 and 4 applies. What is tested is
+    the platform's own contract: validation order, refusal classification, persistence, the
+    gateway's dispatch and event ingestion, and the inbound/status pipelines.
+  - **"Inbound messages appear in the inbox in under 2s" is unmeasured.** The path exists end
+    to end and is tested in pieces, but latency needs a real device and a real delivery.
+  - **The status ladder stops at SENT.** `delivered_supported` is `false` on every message
+    detail response, and `delivered_at`/`read_at` are null — not because nothing was built, but
+    because O3/O4 have not confirmed the receipt event shape. A platform that guessed would be
+    lying to its customers.
+  - **The reconciler is a Laravel command, not a Rust loop.** `messages.status` has one writer
+    and that writer lives in this service; a second one in the gateway would eventually
+    disagree with it. The gateway still owns the transmission facts in `dispatch_attempts`.
+  - **`dispatch_attempts` is migrated from Laravel and written by Rust.** One migration path,
+    two writers of different columns — deliberate, and the only place in the platform where
+    that is true.
+  - Media uploads are validated by magic bytes, declared MIME and a 16 MiB ceiling, but the
+    bytes are never inspected for content safety beyond their type. That is Phase 9's job.
+
+Remaining work:
+  None from Phase 5 except the environment-blocked real-device verification above.
+
+Next phase: PHASE 6 — Campaign system (the core feature).
 ```
 
 ---

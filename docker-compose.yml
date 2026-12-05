@@ -125,6 +125,13 @@ services:
       ENGINE_LEASE_RENEW_MS: ${ENGINE_LEASE_RENEW_MS:-10000}
       DATABASE_URL: postgres://${POSTGRES_USER:-elena}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-elena}
       REDIS_URL: redis://redis:6379
+      # Where the engine forwards its events. In production this is mandatory:
+      # the engine keeps no database, so an event with nowhere to go is an inbound
+      # message that never reaches an inbox. The config refuses to start without
+      # it, which is why it is not defaulted here.
+      ENGINE_GATEWAY_URL: http://rust-gateway:7200
+      ENGINE_GATEWAY_KEY_ID: ${ELENA_INTERNAL_KEY_ID}
+      ENGINE_GATEWAY_KEY_SECRET: ${ELENA_INTERNAL_KEY_SECRET}
     volumes:
       - engine-data:/var/lib/elena/engine
     networks: [internal]
@@ -145,6 +152,10 @@ services:
       ENGINE_URL: http://whatsapp-engine:7100
       ENGINE_KEY_ID: ${ENGINE_INTERNAL_KEY_ID:-dev}
       ENGINE_KEY_SECRET: ${ENGINE_INTERNAL_KEY_SECRET}
+      # Where engine events are forwarded. Without this the gateway accepts a
+      # batch, stores it, and has nowhere to deliver it — the inbox would stay
+      # empty while every service reported healthy.
+      CORE_URL: http://laravel-core:8000
     networks: [internal]
 
   rust-scheduler:
@@ -210,10 +221,54 @@ services:
       CACHE_STORE: redis
       QUEUE_CONNECTION: redis
       LOG_CHANNEL: json
+      # The worker is what actually pushes a message to the gateway, so it needs
+      # the same internal credentials as the web process. Without them every send
+      # is refused at the auth boundary — after the message was accepted with a
+      # 202, which is the confusing part.
+      GATEWAY_URL: http://rust-gateway:7200
+      GATEWAY_KEY_ID: ${ELENA_INTERNAL_KEY_ID}
+      GATEWAY_KEY_SECRET: ${ELENA_INTERNAL_KEY_SECRET}
+      ELENA_INTERNAL_KEY_ID: ${ELENA_INTERNAL_KEY_ID}
+      ELENA_INTERNAL_KEY_SECRET: ${ELENA_INTERNAL_KEY_SECRET}
+      ELENA_ENFORCE_RLS: "true"
     volumes:
       - laravel-storage:/var/www/html/storage
     healthcheck:
       test: ["CMD-SHELL", "php artisan queue:monitor default --max=1000 >/dev/null 2>&1 || exit 1"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks: [internal]
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/laravel-core.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      laravel-core: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    # The Laravel scheduler owns the correctness backstop: the dispatch reconciler
+    # that turns an attempt whose outcome was never observed into `UNKNOWN` plus a
+    # reconciliation task. Without this process nothing ever runs it, and a message
+    # stuck mid-dispatch stays "processing" forever.
+    command: ["php", "artisan", "schedule:work"]
+    environment:
+      APP_ENV: production
+      APP_KEY: ${APP_KEY}
+      DB_HOST: postgres
+      DB_USERNAME: ${POSTGRES_USER:-elena}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      REDIS_HOST: redis
+      CACHE_STORE: redis
+      QUEUE_CONNECTION: redis
+      LOG_CHANNEL: json
+      ELENA_ENFORCE_RLS: "true"
+    volumes:
+      - laravel-storage:/var/www/html/storage
+    healthcheck:
+      test: ["CMD-SHELL", "php artisan schedule:list >/dev/null 2>&1 || exit 1"]
       interval: 60s
       timeout: 10s
       retries: 3

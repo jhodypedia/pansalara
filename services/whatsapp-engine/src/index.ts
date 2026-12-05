@@ -15,6 +15,7 @@
 import { resolveConfig, ConfigError } from './config.js';
 import { createLogger, DefaultDeviceLogger } from './logger.js';
 import { createAdapter } from './adapters/elaina-baileys.adapter.js';
+import { EventForwarder } from './events/forwarder.js';
 import { buildServer } from './server.js';
 import {
   MemoryLeaseStore,
@@ -81,11 +82,32 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Events are forwarded to the gateway, which is the only writer of
+  // transmission facts. Without this the engine's events would reach nothing.
+  let forwarder: EventForwarder | null = null;
+
+  if (config.gatewayUrl) {
+    forwarder = new EventForwarder({
+      gatewayUrl: config.gatewayUrl,
+      keyId: config.gatewayKeyId,
+      keySecret: config.gatewayKeySecret,
+      logger,
+    });
+
+    adapter.onEvent((event) => forwarder?.enqueue(event));
+    logger.info({ gateway: config.gatewayUrl }, 'forwarding engine events to the gateway');
+  } else {
+    logger.warn(
+      'ENGINE_GATEWAY_URL is not set: engine events are produced and discarded. Inbound messages will never reach the inbox.',
+    );
+  }
+
   const app = await buildServer({
     config,
     logger,
     adapter,
     lease: { ttlMs: config.leaseTtlMs, renewIntervalMs: config.leaseRenewMs },
+    forwarder,
   });
 
   let shuttingDown = false;
@@ -100,6 +122,13 @@ async function main(): Promise<void> {
       await app.close();
       // Drain and seal every device before exiting.
       await adapter.shutdown();
+      // Then hand over whatever events the adapter produced while closing: a
+      // disconnect reason is an event, and dropping it would leave the platform
+      // believing a device is still connected.
+      if (forwarder !== null) {
+        await forwarder.stop();
+        logger.info(forwarder.stats(), 'event forwarder drained');
+      }
       logger.info('shutdown complete');
       process.exit(0);
     } catch (error) {

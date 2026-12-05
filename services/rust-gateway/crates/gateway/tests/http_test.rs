@@ -42,6 +42,7 @@ async fn test_state() -> Arc<AppState> {
         database_url,
         database_max_connections: 2,
         redis_url: "redis://127.0.0.1:6379".to_string(),
+        core_url: "http://127.0.0.1:7321".to_string(),
         engine_url: "http://127.0.0.1:7100".to_string(),
         engine_key_id: "dev".to_string(),
         engine_key_secret: "dev-secret".to_string(),

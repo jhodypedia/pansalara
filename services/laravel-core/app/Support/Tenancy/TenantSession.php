@@ -192,6 +192,47 @@ final class TenantSession
     }
 
     /**
+     * Runs a callback inside one tenant, with no user.
+     *
+     * This is the background-work shape: an engine event, a queue job or a
+     * reconciler belongs to a tenant but to no signed-in person. It sets the
+     * tenant GUC — so RLS admits that tenant's rows and nothing else — and leaves
+     * the user GUC and the bypass unset, which is strictly narrower than
+     * `asSystem()`.
+     *
+     * Unlike `activate()` it does not require a `User`, and unlike `asSystem()` it
+     * does not open the platform up. A job that needs to write tenant data should
+     * use this, not the platform bypass.
+     *
+     * @template T
+     *
+     * @param  callable(): T  $callback
+     * @return T
+     */
+    public function inTenant(Tenant $tenant, callable $callback): mixed
+    {
+        $this->context->set($tenant);
+
+        if (! $this->enabled()) {
+            try {
+                return $callback();
+            } finally {
+                $this->context->clear();
+            }
+        }
+
+        $this->set(self::SETTING_TENANT, $tenant->getKey());
+        $this->set(self::SETTING_USER, '');
+        $this->set(self::SETTING_BYPASS, '');
+
+        try {
+            return $callback();
+        } finally {
+            $this->clear();
+        }
+    }
+
+    /**
      * Whether RLS is in play for this connection.
      *
      * Configurable because a test suite on sqlite, or a deployment that runs

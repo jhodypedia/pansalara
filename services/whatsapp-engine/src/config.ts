@@ -45,6 +45,19 @@ const envSchema = z.object({
     .enum(['true', 'false'])
     .default('false')
     .transform((value) => value === 'true'),
+  /**
+   * Where normalized events are forwarded. Empty disables forwarding, which is
+   * only correct for a standalone engine (a test, or a manual socket session);
+   * a deployment without it produces events nobody ever receives.
+   */
+  ENGINE_GATEWAY_URL: z.string().default(''),
+  /**
+   * The gateway expects the same HMAC scheme the engine verifies, and the shared
+   * registry it names. Defaulted to the same development key so a local stack
+   * works without configuration.
+   */
+  ENGINE_GATEWAY_KEY_ID: z.string().default('dev'),
+  ENGINE_GATEWAY_KEY_SECRET: z.string().default('dev-secret'),
 });
 
 export type EngineEnv = z.infer<typeof envSchema>;
@@ -63,6 +76,9 @@ export interface ResolvedConfig {
   redisUrl: string;
   leaseTtlMs: number;
   leaseRenewMs: number;
+  gatewayUrl: string;
+  gatewayKeyId: string;
+  gatewayKeySecret: string;
 }
 
 export class ConfigError extends Error {
@@ -92,6 +108,14 @@ export function resolveConfig(env: NodeJS.ProcessEnv = process.env): ResolvedCon
     }
     if (value.ENGINE_INTERNAL_KEY_SECRET === 'dev-secret') {
       throw new ConfigError('ENGINE_INTERNAL_KEY_SECRET must not be the development default in production.');
+    }
+    if (value.ENGINE_GATEWAY_URL.length === 0) {
+      throw new ConfigError(
+        'ENGINE_GATEWAY_URL must be set in production: the engine produces events, and without a gateway to forward them to they are lost.',
+      );
+    }
+    if (value.ENGINE_GATEWAY_KEY_SECRET === 'dev-secret') {
+      throw new ConfigError('ENGINE_GATEWAY_KEY_SECRET must not be the development default in production.');
     }
   }
 
@@ -125,6 +149,9 @@ export function resolveConfig(env: NodeJS.ProcessEnv = process.env): ResolvedCon
     redisUrl: value.ENGINE_REDIS_URL,
     leaseTtlMs: value.ENGINE_LEASE_TTL_MS,
     leaseRenewMs: value.ENGINE_LEASE_RENEW_MS,
+    gatewayUrl: value.ENGINE_GATEWAY_URL,
+    gatewayKeyId: value.ENGINE_GATEWAY_KEY_ID,
+    gatewayKeySecret: value.ENGINE_GATEWAY_KEY_SECRET,
   };
 }
 
